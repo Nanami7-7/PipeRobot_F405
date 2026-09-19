@@ -1,0 +1,172 @@
+#include "modbus_bus.h"
+
+#include <stddef.h>
+#include <string.h>
+
+#include "errno.h"
+
+static int modbus_bus_map_error(void)
+{
+    return errno == ETIMEDOUT ? MODBUS_BUS_ERR_TIMEOUT : MODBUS_BUS_ERR_IO;
+}
+
+static int modbus_bus_lock(struct modbus_bus *bus)
+{
+    if (bus == NULL || bus->ctx == NULL || bus->mutex == NULL ||
+        !bus->initialized) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    return xSemaphoreTake(bus->mutex, portMAX_DELAY) == pdTRUE
+               ? MODBUS_BUS_OK
+               : MODBUS_BUS_ERR_IO;
+}
+
+static void modbus_bus_unlock(struct modbus_bus *bus)
+{
+    (void)xSemaphoreGive(bus->mutex);
+}
+
+static int modbus_bus_select_slave(struct modbus_bus *bus, uint8_t slave_id)
+{
+    if (modbus_set_slave(bus->ctx, (int)slave_id) < 0) {
+        return modbus_bus_map_error();
+    }
+    return MODBUS_BUS_OK;
+}
+
+int modbus_bus_init(struct modbus_bus *bus,
+                    const char *device,
+                    int baudrate,
+                    char parity,
+                    int data_bits,
+                    int stop_bits)
+{
+    if (bus == NULL || device == NULL || baudrate <= 0 ||
+        data_bits <= 0 || stop_bits <= 0) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    (void)memset(bus, 0, sizeof(*bus));
+    bus->baudrate = (uint32_t)baudrate;
+    bus->parity = parity;
+    bus->data_bits = (uint8_t)data_bits;
+    bus->stop_bits = (uint8_t)stop_bits;
+
+    bus->ctx = modbus_new_st_rtu(device, baudrate, parity, data_bits, stop_bits);
+    if (bus->ctx == NULL) {
+        return modbus_bus_map_error();
+    }
+
+    bus->mutex = xSemaphoreCreateMutex();
+    if (bus->mutex == NULL) {
+        modbus_free(bus->ctx);
+        bus->ctx = NULL;
+        return MODBUS_BUS_ERR_IO;
+    }
+
+    if (modbus_connect(bus->ctx) < 0) {
+        vSemaphoreDelete(bus->mutex);
+        modbus_free(bus->ctx);
+        bus->mutex = NULL;
+        bus->ctx = NULL;
+        return modbus_bus_map_error();
+    }
+
+    bus->initialized = true;
+    return MODBUS_BUS_OK;
+}
+
+int modbus_bus_deinit(struct modbus_bus *bus)
+{
+    if (bus == NULL) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    if (bus->ctx != NULL) {
+        modbus_close(bus->ctx);
+        modbus_free(bus->ctx);
+    }
+    if (bus->mutex != NULL) {
+        vSemaphoreDelete(bus->mutex);
+    }
+
+    (void)memset(bus, 0, sizeof(*bus));
+    return MODBUS_BUS_OK;
+}
+
+bool modbus_bus_is_initialized(const struct modbus_bus *bus)
+{
+    return bus != NULL && bus->initialized && bus->ctx != NULL &&
+           bus->mutex != NULL;
+}
+
+int modbus_bus_read_holding(struct modbus_bus *bus,
+                            uint8_t slave_id,
+                            uint16_t address,
+                            uint16_t *data,
+                            uint16_t count)
+{
+    if (data == NULL || count == 0U || count > 125U) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    int ret = modbus_bus_lock(bus);
+    if (ret != MODBUS_BUS_OK) {
+        return ret;
+    }
+
+    ret = modbus_bus_select_slave(bus, slave_id);
+    if (ret == MODBUS_BUS_OK &&
+        modbus_read_registers(bus->ctx, (int)address, (int)count, data) < 0) {
+        ret = modbus_bus_map_error();
+    }
+
+    modbus_bus_unlock(bus);
+    return ret;
+}
+
+int modbus_bus_write_register(struct modbus_bus *bus,
+                              uint8_t slave_id,
+                              uint16_t address,
+                              uint16_t value)
+{
+    int ret = modbus_bus_lock(bus);
+    if (ret != MODBUS_BUS_OK) {
+        return ret;
+    }
+
+    ret = modbus_bus_select_slave(bus, slave_id);
+    if (ret == MODBUS_BUS_OK &&
+        modbus_write_register(bus->ctx, (int)address, value) < 0) {
+        ret = modbus_bus_map_error();
+    }
+
+    modbus_bus_unlock(bus);
+    return ret;
+}
+
+int modbus_bus_write_registers(struct modbus_bus *bus,
+                               uint8_t slave_id,
+                               uint16_t address,
+                               const uint16_t *data,
+                               uint16_t count)
+{
+    if (data == NULL || count == 0U || count > 123U) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    int ret = modbus_bus_lock(bus);
+    if (ret != MODBUS_BUS_OK) {
+        return ret;
+    }
+
+    ret = modbus_bus_select_slave(bus, slave_id);
+    if (ret == MODBUS_BUS_OK &&
+        modbus_write_registers(bus->ctx, (int)address, (int)count, data) < 0) {
+        ret = modbus_bus_map_error();
+    }
+
+    modbus_bus_unlock(bus);
+    return ret;
+}

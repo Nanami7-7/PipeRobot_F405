@@ -49,6 +49,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485/bsp_rs485.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device_rs485.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/modbus_bus.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_base.c
 )
 
