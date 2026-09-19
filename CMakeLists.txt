@@ -53,6 +53,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_base.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_stepper.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_era.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board/motors.c
 )
 
 # Add include paths
@@ -61,6 +62,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Common
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board
 )
 
 # Add project symbols (macros)
