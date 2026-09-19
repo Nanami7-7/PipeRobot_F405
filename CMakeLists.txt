@@ -49,6 +49,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485/bsp_rs485.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device_rs485.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_base.c
 )
 
 # Add include paths
@@ -56,6 +57,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/Common
 )
 
 # Add project symbols (macros)
