@@ -10,8 +10,8 @@
 /** @brief UART 设备操作函数表 */
 /** @brief UART 适配层操作表，libmodbus 通过它访问实际串口。 */
 struct UART_Device {
-  /* 注册表中的设备名称，例如 rs485。 */
-  char *name;
+  /* 注册表中的只读设备名称，例如 rs485。 */
+  const char *name;
   /* 配置串口参数；成功返回 0。 */
   int (*Init)(struct UART_Device *pDev, int baud, char parity, int data_bit, int stop_bit);
   /* 发送一整帧；成功返回 0，失败返回负值。 */
@@ -24,9 +24,9 @@ struct UART_Device {
 
 /**
  * @brief  按名称查找 UART 设备
- * @param  name  设备名称字符串
+ * @param  name  只读设备名称字符串
  * @retval 设备指针，未找到返回 NULL
  */
-struct UART_Device *GetUARTDevice(char *name);
+struct UART_Device *GetUARTDevice(const char *name);
 
 #endif

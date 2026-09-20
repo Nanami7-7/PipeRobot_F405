@@ -20,7 +20,7 @@ static struct UART_Device *g_uart_devices[] = {&g_rs485_dev};
  * @param  name  设备名称字符串
  * @retval 设备指针，未找到返回 NULL
  */
-struct UART_Device *GetUARTDevice(char *name)
+struct UART_Device *GetUARTDevice(const char *name)
 {
   size_t i;
 

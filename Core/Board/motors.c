@@ -30,13 +30,13 @@ struct motor_base *g_motor_stepper_1;
 struct motor_base *g_motor_stepper_2;
 struct motor_base *g_motor_era;
 
-static struct motor_board_config s_stepper_1_config = {
+static const struct motor_board_config s_stepper_1_config = {
     .name = "stepper-1", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_1_SLAVE_ID }
 };
-static struct motor_board_config s_stepper_2_config = {
+static const struct motor_board_config s_stepper_2_config = {
     .name = "stepper-2", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_2_SLAVE_ID }
 };
-static struct motor_board_config s_era_config = {
+static const struct motor_board_config s_era_config = {
     .name = "era-motor", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_ERA_SLAVE_ID }
 };
 
