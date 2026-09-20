@@ -170,3 +170,51 @@ int modbus_bus_write_registers(struct modbus_bus *bus,
     modbus_bus_unlock(bus);
     return ret;
 }
+
+int modbus_bus_raw_transaction(struct modbus_bus *bus,
+                               struct modbus_raw_request *request)
+{
+    uint8_t frame[MODBUS_MAX_ADU_LENGTH];
+    uint8_t response[MODBUS_MAX_ADU_LENGTH];
+    int ret;
+
+    if (request == NULL || request->response_data == NULL ||
+        request->response_capacity == 0U || request->request_length >
+        (MODBUS_MAX_PDU_LENGTH - 1U)) return MODBUS_BUS_ERR_INVALID;
+    if (request->request_length > 0U && request->request_data == NULL)
+        return MODBUS_BUS_ERR_INVALID;
+
+    ret = modbus_bus_lock(bus);
+    if (ret != MODBUS_BUS_OK) return ret;
+    request->response_length = 0U;
+    ret = modbus_bus_select_slave(bus, request->slave_id);
+    if (ret == MODBUS_BUS_OK) {
+        frame[0] = request->slave_id;
+        frame[1] = request->function_code;
+        if (request->request_length > 0U)
+            (void)memcpy(&frame[2], request->request_data, request->request_length);
+        if (modbus_send_raw_request(bus->ctx, frame,
+                                     (int)(request->request_length + 2U)) < 0) {
+            ret = modbus_bus_map_error();
+        } else {
+            int response_length = modbus_receive_confirmation(bus->ctx, response);
+            if (response_length < 0) {
+                ret = modbus_bus_map_error();
+            } else if (response_length < 2 || response[0] != request->slave_id) {
+                ret = MODBUS_BUS_ERR_PROTOCOL;
+            } else if ((response[1] & 0x80U) != 0U) {
+                ret = MODBUS_BUS_ERR_DEVICE;
+            } else if (response[1] != request->function_code) {
+                ret = MODBUS_BUS_ERR_PROTOCOL;
+            } else if ((uint16_t)response_length > request->response_capacity) {
+                ret = MODBUS_BUS_ERR_INVALID;
+            } else {
+                (void)memcpy(request->response_data, response, (size_t)response_length);
+                request->response_length = (uint16_t)response_length;
+            }
+        }
+    }
+    modbus_bus_unlock(bus);
+    return ret;
+}
+
