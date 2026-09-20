@@ -1,3 +1,10 @@
+/**
+ * @file    motor_era.c
+ * @brief   时代电机 YZ-AIM 的原生运动、反馈和专用功能实现。
+ *
+ * 标准寄存器访问通过 modbus_bus 完成；0x78 和 0x7B 等设备专用功能码
+ * 通过原始 RTU 事务发送，避免把设备语义泄漏到通用总线层。
+ */
 #include "motor_era.h"
 
 #include <limits.h>
@@ -23,6 +30,7 @@
 #define ERA_FUNC_RELATIVE       ((uint8_t)0x78U)
 #define ERA_FUNC_ABSOLUTE       ((uint8_t)0x7bU)
 
+/* 时代电机驱动只接收统一的总线结果，不直接处理 UART 或 libmodbus errno。 */
 static int era_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_OK) return MOTOR_OK;
@@ -40,6 +48,7 @@ static int era_read(struct motor_era *self, uint16_t reg, uint16_t *value)
 {
     return era_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
 }
+/* YZ-AIM 的位置字序为低字在前，读取后再按手册顺序组合成有符号 32 位值。 */
 static int era_read_position(struct motor_era *self, int32_t *position)
 {
     uint16_t words[2];
@@ -51,6 +60,7 @@ static int era_read_position(struct motor_era *self, int32_t *position)
     }
     return ret;
 }
+/* 0x78/0x7B 是设备专用功能码，必须通过原始事务保持整帧和总线锁的一致性。 */
 static int era_raw_position(struct motor_era *self, uint8_t function, int32_t position)
 {
     uint8_t payload[4];
@@ -72,6 +82,7 @@ static int era_raw_position(struct motor_era *self, uint8_t function, int32_t po
     return era_map_bus_error(modbus_bus_raw_transaction(self->bus, &request));
 }
 
+/* 公共初始化回调只确认总线可用，不提前修改使能或运行状态。 */
 static int era_init_op(struct motor_base *me)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
@@ -117,6 +128,7 @@ static int era_status(struct motor_base *me, struct motor_status *status)
     *status = next;
     return MOTOR_OK;
 }
+/* 时代电机相对位置命令使用手册规定的设备原生位置计数。 */
 static int era_move_relative(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
@@ -124,6 +136,7 @@ static int era_move_relative(struct motor_base *me, int64_t position)
     if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
+/* 绝对位置命令使用多圈绝对位置的设备原生单位。 */
 static int era_move_absolute(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
@@ -212,6 +225,7 @@ static int era_write_parameter(struct motor_base *me, uint16_t address, uint32_t
     return era_write(container_of(me, struct motor_era, base), address, (uint16_t)value);
 }
 
+/* 专用功能值只有写入成功后才更新软件缓存。 */
 int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
 {
     if (motor == NULL || function > 0xffffU) return MOTOR_ERR_INVALID;
@@ -259,6 +273,7 @@ static const struct motor_config_ops era_config_ops = {
     .read_parameter = era_read_parameter, .write_parameter = era_write_parameter,
 };
 
+/* 创建时代电机对象并绑定共享总线，寄存器访问仍由 ops 回调完成。 */
 int motor_era_init(struct motor_era *motor, const char *name,
                    struct modbus_bus *bus, uint8_t slave_id)
 {

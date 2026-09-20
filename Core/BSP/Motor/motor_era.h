@@ -1,3 +1,10 @@
+/**
+ * @file    motor_era.h
+ * @brief   时代电机 YZ-AIM 驱动对象和专用操作声明。
+ *
+ * 公共能力通过 motor_base 暴露；多圈零点、特殊功能以及专用功能码操作
+ * 保留在本驱动的扩展接口中。
+ */
 #ifndef MOTOR_ERA_H
 #define MOTOR_ERA_H
 
@@ -6,11 +13,17 @@
 
 struct modbus_bus;
 
+/* 时代电机具体对象；专用缓存不放入公共 motor_base，避免污染基类。 */
 struct motor_era {
+    /* 公共基类句柄和分组 ops 表。 */
     struct motor_base base;
+    /* 共享的 Modbus RTU 总线对象。 */
     struct modbus_bus *bus;
+    /* 最近一次确认成功的速度，单位为手册规定的 r/min。 */
     int32_t cached_velocity;
+    /* 最近一次确认成功的多圈位置/脉冲计数。 */
     int32_t cached_position;
+    /* 最近一次确认成功的设备专用功能值。 */
     uint32_t cached_special_function;
 };
 

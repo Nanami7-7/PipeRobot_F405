@@ -1,3 +1,9 @@
+/**
+ * @file    motor_modbus.h
+ * @brief   电机 Modbus 32 位数据和寄存器字序辅助函数。
+ *
+ * 显式拆分高低 16 位，避免依赖 MCU 对齐方式、编译器布局和裸指针强制转换。
+ */
 #ifndef MOTOR_MODBUS_H
 #define MOTOR_MODBUS_H
 

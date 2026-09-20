@@ -1,19 +1,29 @@
+/**
+ * @file    motor_base.c
+ * @brief   电机公共基类操作包装实现。
+ *
+ * 本文件不直接访问 UART 或 Modbus，只负责检查对象状态、分发 ops 回调，
+ * 并在底层操作成功后更新公共软件状态。
+ */
 #include "motor_base.h"
 
 #include <stddef.h>
 
+/* 保存最近一次结果，便于上层在调用失败后诊断具体错误。 */
 static int motor_store_result(struct motor_base *me, int ret)
 {
     if (me != NULL) me->last_error = ret;
     return ret;
 }
 
+/* 所有公共包装函数先检查对象和初始化状态，再调用子类实现。 */
 static int motor_check(struct motor_base *me)
 {
     if (me == NULL || me->ops == NULL) return MOTOR_ERR_INVALID;
     return me->is_initialized ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
 }
 
+/* 仅初始化公共字段，不在此处访问设备；实际硬件初始化由 ops->init 完成。 */
 int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
                     uint32_t capabilities, const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
@@ -40,6 +50,7 @@ bool motor_has_capability(const struct motor_base *me, uint32_t capability)
     return me != NULL && (me->capabilities & capability) == capability;
 }
 
+/* 子类初始化成功后才置位 is_initialized，失败时保持未初始化状态。 */
 int motor_init(struct motor_base *me)
 {
     if (me == NULL || me->ops == NULL) return MOTOR_ERR_INVALID;
@@ -124,6 +135,7 @@ int motor_get_status(struct motor_base *me, struct motor_status *status)
     return motor_store_result(me, ret);
 }
 
+/* 运动接口表达运动意图，参数单位由具体设备定义，包装层不做机械换算。 */
 #define MOTION_CALL(member, arguments) \
     do { \
         int ret = motor_check(me); \
@@ -155,6 +167,7 @@ int motor_home(struct motor_base *me)
 
 #undef MOTION_CALL
 
+/* 普通反馈接口未实现时静默成功，但驱动不得伪造输出数据或有效标志。 */
 #define FEEDBACK_CALL(member, arguments) \
     do { \
         int ret = motor_check(me); \
@@ -192,6 +205,7 @@ int motor_get_alarm(struct motor_base *me, uint32_t *alarm)
 
 #undef FEEDBACK_CALL
 
+/* 配置接口保持与设备实现解耦；不支持的普通配置不会发送 Modbus 帧。 */
 #define CONFIG_CALL(member, arguments) \
     do { \
         int ret = motor_check(me); \

@@ -1,3 +1,10 @@
+/**
+ * @file    motor_base.h
+ * @brief   电机公共基类、分组操作接口和统一错误语义。
+ *
+ * 上层只通过本文件提供的包装函数表达生命周期、运动、反馈和配置意图。
+ * 具体电机驱动负责把这些意图转换为设备寄存器或专用 Modbus 事务。
+ */
 #ifndef MOTOR_BASE_H
 #define MOTOR_BASE_H
 

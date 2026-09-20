@@ -7,6 +7,7 @@
 #include <string.h>
 
 
+/* 当前工程注册 UART3 对应的自动收发 RS485 设备。 */
 extern struct UART_Device g_rs485_dev;
 static struct UART_Device *g_uart_devices[] = {&g_rs485_dev};
 

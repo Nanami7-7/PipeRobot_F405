@@ -1,3 +1,10 @@
+/**
+ * @file    motors.c
+ * @brief   板级 Modbus 电机实例初始化和回滚处理。
+ *
+ * 两个步进电机和一个时代电机共享同一个 UART3/RS485 总线对象。
+ * 只有全部设备初始化成功后才发布全局基类句柄，避免上层看到半初始化对象。
+ */
 #include "motors.h"
 
 #include <stdbool.h>
@@ -33,12 +40,14 @@ static struct motor_board_config s_era_config = {
     .name = "era-motor", .slave_id = MOTOR_ERA_SLAVE_ID, .bus = &s_modbus_bus
 };
 
+/* 先撤销发布，再执行清理，确保失败回滚期间上层不会拿到悬空句柄。 */
 static void motors_unpublish(void)
 {
     g_motor_stepper_1 = NULL;
     g_motor_stepper_2 = NULL;
     g_motor_era = NULL;
 }
+/* 按已完成初始化的逆序释放设备和共享总线，支持任一步失败回滚。 */
 static void motors_cleanup(void)
 {
     motors_unpublish();
@@ -47,6 +56,7 @@ static void motors_cleanup(void)
     if (s_stepper_1_initialized) { (void)motor_deinit(&s_motor_stepper_1.base); s_stepper_1_initialized = false; }
     if (s_bus_initialized) { (void)modbus_bus_deinit(&s_modbus_bus); s_bus_initialized = false; }
 }
+/* Board 层把总线错误转换为对外统一的电机错误码。 */
 static int motors_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_ERR_TIMEOUT) return MOTOR_ERR_TIMEOUT;
@@ -55,6 +65,7 @@ static int motors_map_bus_error(int ret)
     if (ret == MODBUS_BUS_ERR_DEVICE) return MOTOR_ERR_DEVICE;
     return MOTOR_ERR_IO;
 }
+/* 初始化顺序为共享总线、两个步进电机、时代电机，全部成功后再发布句柄。 */
 int motors_board_init(void)
 {
     int ret;
@@ -90,6 +101,7 @@ int motors_board_init(void)
     g_motor_era = &s_motor_era.base;
     return MOTOR_OK;
 }
+/* 对外提供幂等的板级释放入口。 */
 int motors_board_deinit(void)
 {
     motors_cleanup();

@@ -1,3 +1,10 @@
+/**
+ * @file    modbus_bus.c
+ * @brief   共享 Modbus RTU 总线实现。
+ *
+ * 每笔事务都在同一个互斥锁保护下完成“选择从站—发送—接收—校验”，
+ * 防止多个任务或多个电机对象交叉使用同一条 RS485 总线。
+ */
 #include "modbus_bus.h"
 
 #include <stddef.h>
@@ -7,11 +14,13 @@
 
 #include "bsp_rs485_conf.h"
 
+/* 将 libmodbus/底层 UART 的 errno 统一映射为总线层错误码。 */
 static int modbus_bus_map_error(void)
 {
     return errno == ETIMEDOUT ? MODBUS_BUS_ERR_TIMEOUT : MODBUS_BUS_ERR_IO;
 }
 
+/* 锁的粒度覆盖完整事务，不能只锁发送或只锁接收。 */
 static int modbus_bus_lock(struct modbus_bus *bus)
 {
     if (bus == NULL || bus->ctx == NULL || bus->mutex == NULL ||
@@ -37,6 +46,7 @@ static int modbus_bus_select_slave(struct modbus_bus *bus, uint8_t slave_id)
     return MODBUS_BUS_OK;
 }
 
+/* 创建 libmodbus 上下文、设置超时、创建锁并建立连接；失败时逐级回收资源。 */
 int modbus_bus_init(struct modbus_bus *bus,
                     const char *device,
                     int baudrate,
@@ -93,6 +103,7 @@ int modbus_bus_init(struct modbus_bus *bus,
     return MODBUS_BUS_OK;
 }
 
+/* 释放连接、libmodbus 上下文和互斥锁，并清空总线状态。 */
 int modbus_bus_deinit(struct modbus_bus *bus)
 {
     if (bus == NULL) {
@@ -117,6 +128,7 @@ bool modbus_bus_is_initialized(const struct modbus_bus *bus)
            bus->mutex != NULL;
 }
 
+/* 标准保持寄存器读取：选择从站和读取操作在同一把锁内完成。 */
 int modbus_bus_read_holding(struct modbus_bus *bus,
                             uint8_t slave_id,
                             uint16_t address,
@@ -142,6 +154,7 @@ int modbus_bus_read_holding(struct modbus_bus *bus,
     return ret;
 }
 
+/* 标准 0x06 单寄存器写入。 */
 int modbus_bus_write_register(struct modbus_bus *bus,
                               uint8_t slave_id,
                               uint16_t address,
@@ -162,6 +175,8 @@ int modbus_bus_write_register(struct modbus_bus *bus,
     return ret;
 }
 
+/* 标准 0x06 单寄存器写入。 */
+/* 标准 0x10 多寄存器写入。 */
 int modbus_bus_write_registers(struct modbus_bus *bus,
                                uint8_t slave_id,
                                uint16_t address,
@@ -187,6 +202,7 @@ int modbus_bus_write_registers(struct modbus_bus *bus,
     return ret;
 }
 
+/* 自定义功能码也必须经过统一的地址、功能码、异常响应和长度校验。 */
 int modbus_bus_raw_transaction(struct modbus_bus *bus,
                                struct modbus_raw_request *request)
 {

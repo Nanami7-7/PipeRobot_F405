@@ -1,3 +1,10 @@
+/**
+ * @file    motor_stepper.c
+ * @brief   PMC006B6 步进电机的原生运动与反馈实现。
+ *
+ * 位置使用控制器原生位置计数，速度使用 pps 等手册定义的设备原生单位。
+ * 所有通信均通过 modbus_bus 完成，驱动层不直接操作 UART。
+ */
 #include "motor_stepper.h"
 
 #include <limits.h>
@@ -30,6 +37,7 @@ static const struct motor_register32 s_pmc_motor_position = { PMC_REG_MOTOR_POSI
 static const struct motor_register32 s_pmc_encoder_position = { PMC_REG_ENCODER_POSITION, PMC_REG_ENCODER_POSITION + 1U };
 static const struct motor_register32 s_pmc_realtime_speed = { PMC_REG_REALTIME_SPEED, PMC_REG_REALTIME_SPEED + 1U };
 
+/* 把总线错误转换为电机公共错误，避免上层依赖 libmodbus 的 errno。 */
 static int stepper_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_OK) return MOTOR_OK;
@@ -47,6 +55,7 @@ static int stepper_read(struct motor_stepper *self, uint16_t reg, uint16_t *valu
 {
     return stepper_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
 }
+/* PMC006B6 的 32 位量按显式高低字地址写入，避免依赖内存字节序。 */
 static int stepper_write_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t value)
 {
     uint16_t words[2];
@@ -54,6 +63,7 @@ static int stepper_write_s32(struct motor_stepper *self, const struct motor_regi
     return stepper_map_bus_error(modbus_bus_write_registers(self->bus, self->base.slave_id,
                                                              map->high_reg, words, 2U));
 }
+/* 只有读取成功后才更新调用者输出和驱动缓存。 */
 static int stepper_read_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t *value)
 {
     uint16_t words[2];
@@ -77,6 +87,7 @@ static int stepper_check_i32(int64_t value, int32_t *out)
     return MOTOR_OK;
 }
 
+/* ops 回调只检查共享总线；公共状态由 motor_base 包装函数维护。 */
 static int stepper_init_op(struct motor_base *me)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
@@ -125,6 +136,7 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     return MOTOR_OK;
 }
 
+/* 相对运动直接使用 PMC006B6 原生位置计数，不在底层换算为毫米。 */
 static int stepper_move_relative(struct motor_base *me, int64_t position)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
@@ -135,6 +147,7 @@ static int stepper_move_relative(struct motor_base *me, int64_t position)
     if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
+/* 绝对运动目标值使用 PMC006B6 控制器原生位置单位。 */
 static int stepper_move_absolute(struct motor_base *me, int64_t position)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
@@ -235,6 +248,7 @@ static const struct motor_config_ops stepper_config_ops = {
     .read_parameter = stepper_read_parameter, .write_parameter = stepper_write_parameter,
 };
 
+/* 组装对象、能力位和四组 ops；不在构造阶段发布全局句柄。 */
 int motor_stepper_init(struct motor_stepper *motor, const char *name,
                        struct modbus_bus *bus, uint8_t slave_id)
 {
