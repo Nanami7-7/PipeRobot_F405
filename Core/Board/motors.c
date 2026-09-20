@@ -13,9 +13,9 @@
 #include "motor_era.h"
 #include "motor_stepper.h"
 
-#define MOTOR_STEPPER_1_SLAVE_ID ((uint8_t)1U)
-#define MOTOR_STEPPER_2_SLAVE_ID ((uint8_t)2U)
-#define MOTOR_ERA_SLAVE_ID       ((uint8_t)3U)
+#define MOTOR_STEPPER_1_SLAVE_ID ((uint8_t)1U) /* 变径。 */
+#define MOTOR_STEPPER_2_SLAVE_ID ((uint8_t)2U) /* 转台旋转。 */
+#define MOTOR_ERA_SLAVE_ID       ((uint8_t)3U) /* 打磨角度调整。 */
 
 static struct modbus_bus s_modbus_bus;
 static struct motor_stepper s_motor_stepper_1;

@@ -29,31 +29,30 @@ enum modbus_bus_result {
     MODBUS_BUS_ERR_DEVICE = -5,
 };
 
-/* request_data 不包含从站地址和功能码，response_data 包含完整响应帧。 */
-/* 原始事务只封装通用帧传输，不在总线层解释某个设备的业务含义。 */
+/*
+ * request_data 只包含功能码之后的数据，不包含从站地址、功能码和 CRC。
+ * response_data 由总线层填充为完整响应帧，包含从站地址、功能码、数据和 CRC。
+ * 原始事务只封装通用帧传输，不在总线层解释某个设备的业务含义。
+ */
 struct modbus_raw_request {
-    /* 目标从站地址。 */
-    uint8_t slave_id;
-    /* 标准或设备自定义功能码。 */
-    uint8_t function_code;
-    const uint8_t *request_data;
-    uint16_t request_length;
-    uint8_t *response_data;
-    uint16_t response_capacity;
-    uint16_t response_length;
+    uint8_t slave_id;              /* 目标从站地址。 */
+    uint8_t function_code;         /* 标准或设备自定义功能码。 */
+    const uint8_t *request_data;   /* 功能码之后的请求数据。 */
+    uint16_t request_length;       /* request_data 的字节数。 */
+    uint8_t *response_data;        /* 完整响应帧接收缓冲区。 */
+    uint16_t response_capacity;    /* response_data 的容量。 */
+    uint16_t response_length;      /* 实际响应帧长度，包含地址、功能码、数据和 CRC。 */
 };
 
 /* 一条物理总线的上下文、配置和互斥锁。 */
 struct modbus_bus {
-    /* libmodbus 上下文，由本层创建和释放。 */
-    modbus_t *ctx;
-    /* 保护完整 Modbus 请求响应事务的 FreeRTOS 互斥锁。 */
-    SemaphoreHandle_t mutex;
-    uint32_t baudrate;
-    char parity;
-    uint8_t data_bits;
-    uint8_t stop_bits;
-    bool initialized;
+    modbus_t *ctx;                /* libmodbus 上下文，由本层创建和释放。 */
+    SemaphoreHandle_t mutex;      /* 保护完整请求-响应事务的互斥锁。 */
+    uint32_t baudrate;            /* 创建上下文时使用的波特率快照。 */
+    char parity;                  /* 创建上下文时使用的校验方式快照。 */
+    uint8_t data_bits;             /* 创建上下文时使用的数据位快照。 */
+    uint8_t stop_bits;             /* 创建上下文时使用的停止位快照。 */
+    bool initialized;              /* 总线对象和互斥锁是否均已初始化。 */
 };
 
 int modbus_bus_init(struct modbus_bus *bus, const char *device, int baudrate,
