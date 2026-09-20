@@ -20,6 +20,15 @@ struct motor_modbus_endpoint {
     uint8_t slave_id;
 };
 
+/*
+ * 具体驱动缓存的有效性位。
+ * 数值字段即使等于 0，也只有对应有效位被置位时才表示“已经从设备确认过”。
+ */
+#define MOTOR_CACHE_VALID_POSITION          (1UL << 0)
+#define MOTOR_CACHE_VALID_VELOCITY          (1UL << 1)
+#define MOTOR_CACHE_VALID_MODE              (1UL << 2)
+#define MOTOR_CACHE_VALID_SPECIAL_FUNCTION  (1UL << 3)
+
 /* 32 位寄存器映射显式记录高低字地址，避免依赖裸指针和 MCU 字节序。 */
 struct motor_register32 {
     uint16_t high_reg;

@@ -25,6 +25,8 @@ struct motor_era {
     int32_t cached_position;
     /* 最近一次确认成功的设备专用功能值。 */
     uint32_t cached_special_function;
+    /* 缓存有效性位，不能用缓存数值是否为 0 来判断数据是否有效。 */
+    uint32_t cache_valid_fields;
 };
 
 int motor_era_init(struct motor_era *motor, const char *name,

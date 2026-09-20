@@ -25,6 +25,8 @@ struct motor_stepper {
     int64_t cached_position;
     /* 最近一次确认成功的工作模式。 */
     uint32_t cached_mode;
+    /* 缓存有效性位，不能用缓存数值是否为 0 来判断数据是否有效。 */
+    uint32_t cache_valid_fields;
 };
 
 int motor_stepper_init(struct motor_stepper *motor, const char *name,

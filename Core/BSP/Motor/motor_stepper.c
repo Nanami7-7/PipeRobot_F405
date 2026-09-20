@@ -135,6 +135,11 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
         next.state_flags |= MOTOR_STATE_TARGET_REACHED;
     }
     if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
+
+    /* 整个状态快照读取成功后，才同步位置和速度缓存及其有效位。 */
+    self->cached_position = position;
+    self->cached_velocity = velocity;
+    self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION | MOTOR_CACHE_VALID_VELOCITY;
     *status = next;
     return MOTOR_OK;
 }
@@ -164,14 +169,20 @@ static int stepper_set_velocity(struct motor_base *me, int32_t velocity)
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     int ret = stepper_check_ready(self);
     if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_velocity, velocity);
-    if (ret == MOTOR_OK) self->cached_velocity = velocity;
+    if (ret == MOTOR_OK) {
+        self->cached_velocity = velocity;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+    }
     return ret;
 }
 static int stepper_get_velocity(struct motor_base *me, int32_t *velocity)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     int ret = stepper_read_s32(self, &s_pmc_realtime_speed, velocity);
-    if (ret == MOTOR_OK) self->cached_velocity = *velocity;
+    if (ret == MOTOR_OK) {
+        self->cached_velocity = *velocity;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+    }
     return ret;
 }
 static int stepper_set_acceleration(struct motor_base *me, uint32_t acceleration)
@@ -186,8 +197,14 @@ static int stepper_set_deceleration(struct motor_base *me, uint32_t deceleration
 }
 static int stepper_get_position(struct motor_base *me, int64_t *position)
 {
-    int32_t value; int ret = stepper_read_s32(container_of(me, struct motor_stepper, base), &s_pmc_motor_position, &value);
-    if (ret == MOTOR_OK) *position = value;
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int32_t value;
+    int ret = stepper_read_s32(self, &s_pmc_motor_position, &value);
+    if (ret == MOTOR_OK) {
+        *position = value;
+        self->cached_position = value;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION;
+    }
     return ret;
 }
 static int stepper_get_encoder_position(struct motor_base *me, int64_t *position)
@@ -201,14 +218,21 @@ static int stepper_set_mode(struct motor_base *me, uint32_t mode)
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     if (mode > 5U) return MOTOR_ERR_RANGE;
     int ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
-    if (ret == MOTOR_OK) self->cached_mode = mode;
+    if (ret == MOTOR_OK) {
+        self->cached_mode = mode;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
+    }
     return ret;
 }
 static int stepper_get_mode(struct motor_base *me, uint32_t *mode)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     uint16_t raw; int ret = stepper_read(self, PMC_REG_MODE, &raw);
-    if (ret == MOTOR_OK) { self->cached_mode = raw; *mode = raw; }
+    if (ret == MOTOR_OK) {
+        self->cached_mode = raw;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
+        *mode = raw;
+    }
     return ret;
 }
 static int stepper_save(struct motor_base *me)
@@ -262,6 +286,7 @@ int motor_stepper_init(struct motor_stepper *motor, const char *name,
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
     motor->endpoint = *endpoint;
+    motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, caps, &stepper_ops,
                            &stepper_motion_ops, &stepper_feedback_ops, &stepper_config_ops);
 }

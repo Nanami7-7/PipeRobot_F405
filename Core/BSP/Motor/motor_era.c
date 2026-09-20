@@ -128,6 +128,11 @@ static int era_status(struct motor_base *me, struct motor_status *status)
         next.state_flags |= MOTOR_STATE_TARGET_REACHED;
     }
     if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
+
+    /* 整个状态快照读取成功后，才同步设备反馈缓存及其有效位。 */
+    self->cached_position = position;
+    self->cached_velocity = next.velocity;
+    self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION | MOTOR_CACHE_VALID_VELOCITY;
     *status = next;
     return MOTOR_OK;
 }
@@ -150,14 +155,21 @@ static int era_set_velocity(struct motor_base *me, int32_t velocity)
     struct motor_era *self = container_of(me, struct motor_era, base);
     if (velocity < 0 || velocity > 3000) return MOTOR_ERR_RANGE;
     int ret = era_write(self, ERA_REG_TARGET_SPEED, (uint16_t)velocity);
-    if (ret == MOTOR_OK) self->cached_velocity = velocity;
+    if (ret == MOTOR_OK) {
+        self->cached_velocity = velocity;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+    }
     return ret;
 }
 static int era_get_velocity(struct motor_base *me, int32_t *velocity)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
     uint16_t raw; int ret = era_read(self, ERA_REG_REAL_SPEED, &raw);
-    if (ret == MOTOR_OK) { *velocity = (int32_t)(raw / 10U); self->cached_velocity = *velocity; }
+    if (ret == MOTOR_OK) {
+        *velocity = (int32_t)(raw / 10U);
+        self->cached_velocity = *velocity;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+    }
     return ret;
 }
 static int era_set_acceleration(struct motor_base *me, uint32_t acceleration)
@@ -172,8 +184,14 @@ static int era_home(struct motor_base *me)
 }
 static int era_get_position(struct motor_base *me, int64_t *position)
 {
-    int32_t value; int ret = era_read_position(container_of(me, struct motor_era, base), &value);
-    if (ret == MOTOR_OK) *position = value;
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    int32_t value;
+    int ret = era_read_position(self, &value);
+    if (ret == MOTOR_OK) {
+        *position = value;
+        self->cached_position = value;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION;
+    }
     return ret;
 }
 static int era_get_encoder_position(struct motor_base *me, int64_t *position)
@@ -206,7 +224,11 @@ static int era_get_mode(struct motor_base *me, uint32_t *mode)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
     uint16_t raw; int ret = era_read(self, ERA_REG_SPECIAL, &raw);
-    if (ret == MOTOR_OK) { *mode = raw; self->cached_special_function = raw; }
+    if (ret == MOTOR_OK) {
+        *mode = raw;
+        self->cached_special_function = raw;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_SPECIAL_FUNCTION;
+    }
     return ret;
 }
 static int era_save(struct motor_base *me)
@@ -230,7 +252,10 @@ int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
 {
     if (motor == NULL || function > 0xffffU) return MOTOR_ERR_INVALID;
     int ret = era_write(motor, ERA_REG_SPECIAL, (uint16_t)function);
-    if (ret == MOTOR_OK) motor->cached_special_function = function;
+    if (ret == MOTOR_OK) {
+        motor->cached_special_function = function;
+        motor->cache_valid_fields |= MOTOR_CACHE_VALID_SPECIAL_FUNCTION;
+    }
     return ret;
 }
 int motor_era_set_multiturn_zero(struct motor_era *motor)
@@ -287,6 +312,7 @@ int motor_era_init(struct motor_era *motor, const char *name,
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
     motor->endpoint = *endpoint;
+    motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, caps, &era_ops,
                            &era_motion_ops, &era_feedback_ops, &era_config_ops);
 }
