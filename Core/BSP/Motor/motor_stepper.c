@@ -183,7 +183,6 @@ static int stepper_set_deceleration(struct motor_base *me, uint32_t deceleration
     if (deceleration > 0xffffU) return MOTOR_ERR_RANGE;
     return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_DECELERATION, (uint16_t)deceleration);
 }
-static int stepper_halt(struct motor_base *me) { return stepper_stop(me); }
 static int stepper_get_position(struct motor_base *me, int64_t *position)
 {
     int32_t value; int ret = stepper_read_s32(container_of(me, struct motor_stepper, base), &s_pmc_motor_position, &value);
@@ -230,13 +229,13 @@ static int stepper_write_parameter(struct motor_base *me, uint16_t address, uint
 static const struct motor_ops stepper_ops = {
     .init = stepper_init_op, .deinit = NULL, .enable = stepper_enable,
     .disable = stepper_disable, .stop = stepper_stop, .quick_stop = stepper_stop,
-    .reset = NULL, .clear_fault = stepper_clear_fault, .get_status = stepper_status,
+    .reset = NULL, .clear_fault = stepper_clear_fault,
 };
 static const struct motor_motion_ops stepper_motion_ops = {
     .move_relative = stepper_move_relative, .move_absolute = stepper_move_absolute,
-    .set_velocity = stepper_set_velocity, .get_velocity = stepper_get_velocity,
+    .set_velocity = stepper_set_velocity,
     .set_acceleration = stepper_set_acceleration, .set_deceleration = stepper_set_deceleration,
-    .halt = stepper_halt, .quick_stop = stepper_stop, .home = NULL,
+    .home = NULL,
 };
 static const struct motor_feedback_ops stepper_feedback_ops = {
     .get_position = stepper_get_position, .get_encoder_position = stepper_get_encoder_position,

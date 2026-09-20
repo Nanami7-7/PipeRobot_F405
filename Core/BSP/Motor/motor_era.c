@@ -164,7 +164,6 @@ static int era_set_acceleration(struct motor_base *me, uint32_t acceleration)
     if (acceleration > 0xffffU) return MOTOR_ERR_RANGE;
     return era_write(container_of(me, struct motor_era, base), ERA_REG_ACCELERATION, (uint16_t)acceleration);
 }
-static int era_halt(struct motor_base *me) { return era_stop(me); }
 static int era_home(struct motor_base *me)
 {
     /* 特殊功能 1：自动回机械原点；是否保存参数由调用者决定。 */
@@ -254,13 +253,12 @@ int motor_era_send_absolute_position(struct motor_era *motor, int32_t position)
 static const struct motor_ops era_ops = {
     .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
     .stop = era_stop, .quick_stop = era_stop, .reset = NULL, .clear_fault = NULL,
-    .get_status = era_status,
 };
 static const struct motor_motion_ops era_motion_ops = {
     .move_relative = era_move_relative, .move_absolute = era_move_absolute,
-    .set_velocity = era_set_velocity, .get_velocity = era_get_velocity,
+    .set_velocity = era_set_velocity,
     .set_acceleration = era_set_acceleration, .set_deceleration = NULL,
-    .halt = era_halt, .quick_stop = era_stop, .home = era_home,
+    .home = era_home,
 };
 static const struct motor_feedback_ops era_feedback_ops = {
     .get_position = era_get_position, .get_encoder_position = era_get_encoder_position,

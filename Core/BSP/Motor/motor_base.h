@@ -41,7 +41,7 @@ struct motor_base;
 #define MOTOR_CAP_RESET               (1UL << 20)
 #define MOTOR_CAP_CLEAR_FAULT         (1UL << 21)
 
-/* 状态字段有效性标志；没有对应硬件反馈时不能伪造数值。 */
+/* 状态字段有效性标志；下一阶段将与设备状态标志拆分。 */
 #define MOTOR_STATUS_VALID_POSITION       (1UL << 0)
 #define MOTOR_STATUS_VALID_VELOCITY       (1UL << 1)
 #define MOTOR_STATUS_VALID_CURRENT        (1UL << 2)
@@ -66,6 +66,7 @@ enum motor_result {
     MOTOR_ERR_FAULT = -10,
 };
 
+/* 阶段 1 第一部分暂保留旧状态字段，下一提交将拆分有效性和状态。 */
 struct motor_status {
     uint32_t flags;
     uint32_t alarm_code;
@@ -88,7 +89,6 @@ struct motor_ops {
     int (*quick_stop)(struct motor_base *me);
     int (*reset)(struct motor_base *me);
     int (*clear_fault)(struct motor_base *me);
-    int (*get_status)(struct motor_base *me, struct motor_status *status);
 };
 
 /* 运动意图接口，参数使用具体设备的原生单位。 */
@@ -96,15 +96,12 @@ struct motor_motion_ops {
     int (*move_relative)(struct motor_base *me, int64_t position);
     int (*move_absolute)(struct motor_base *me, int64_t position);
     int (*set_velocity)(struct motor_base *me, int32_t velocity);
-    int (*get_velocity)(struct motor_base *me, int32_t *velocity);
     int (*set_acceleration)(struct motor_base *me, uint32_t acceleration);
     int (*set_deceleration)(struct motor_base *me, uint32_t deceleration);
-    int (*halt)(struct motor_base *me);
-    int (*quick_stop)(struct motor_base *me);
     int (*home)(struct motor_base *me);
 };
 
-/* 反馈接口；字段不可用时由驱动通过 flags 明确标记。 */
+/* 反馈接口；读取接口未实现时必须返回 MOTOR_ERR_NOT_IMPLEMENTED。 */
 struct motor_feedback_ops {
     int (*get_position)(struct motor_base *me, int64_t *position);
     int (*get_encoder_position)(struct motor_base *me, int64_t *position);
@@ -132,6 +129,7 @@ struct motor_base {
     const struct motor_motion_ops *motion_ops;
     const struct motor_feedback_ops *feedback_ops;
     const struct motor_config_ops *config_ops;
+
     bool is_initialized;
     bool is_enabled;
     bool is_running;
@@ -153,17 +151,16 @@ int motor_stop(struct motor_base *me);
 int motor_quick_stop(struct motor_base *me);
 int motor_reset(struct motor_base *me);
 int motor_clear_fault(struct motor_base *me);
-int motor_get_status(struct motor_base *me, struct motor_status *status);
 
 int motor_move_relative(struct motor_base *me, int64_t position);
 int motor_move_absolute(struct motor_base *me, int64_t position);
 int motor_set_velocity(struct motor_base *me, int32_t velocity);
-int motor_get_velocity(struct motor_base *me, int32_t *velocity);
 int motor_set_acceleration(struct motor_base *me, uint32_t acceleration);
 int motor_set_deceleration(struct motor_base *me, uint32_t deceleration);
-int motor_halt(struct motor_base *me);
 int motor_home(struct motor_base *me);
 
+int motor_get_status(struct motor_base *me, struct motor_status *status);
+int motor_get_velocity(struct motor_base *me, int32_t *velocity);
 int motor_get_position(struct motor_base *me, int64_t *position);
 int motor_get_encoder_position(struct motor_base *me, int64_t *position);
 int motor_get_current(struct motor_base *me, int32_t *current);
