@@ -5,6 +5,8 @@
 
 #include "errno.h"
 
+#include "bsp_rs485_conf.h"
+
 static int modbus_bus_map_error(void)
 {
     return errno == ETIMEDOUT ? MODBUS_BUS_ERR_TIMEOUT : MODBUS_BUS_ERR_IO;
@@ -55,6 +57,20 @@ int modbus_bus_init(struct modbus_bus *bus,
 
     bus->ctx = modbus_new_st_rtu(device, baudrate, parity, data_bits, stop_bits);
     if (bus->ctx == NULL) {
+        return modbus_bus_map_error();
+    }
+
+    /*
+     * libmodbus 的超时必须在连接前设置。响应超时控制整笔 RTU 请求，
+     * 字节超时控制已经收到首字节后，帧内相邻字节之间允许的最大间隔。
+     * 这些值以微秒传给 libmodbus，底层 UART 适配层再转换为毫秒。
+     */
+    if (modbus_set_response_timeout(
+            bus->ctx, 0U, BSP_RS485_MODBUS_RESPONSE_TIMEOUT_MS * 1000U) < 0 ||
+        modbus_set_byte_timeout(
+            bus->ctx, 0U, BSP_RS485_MODBUS_BYTE_TIMEOUT_MS * 1000U) < 0) {
+        modbus_free(bus->ctx);
+        bus->ctx = NULL;
         return modbus_bus_map_error();
     }
 
@@ -217,4 +233,3 @@ int modbus_bus_raw_transaction(struct modbus_bus *bus,
     modbus_bus_unlock(bus);
     return ret;
 }
-

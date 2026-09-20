@@ -4,6 +4,8 @@
  */
 #include "uart_device.h"
 
+#include "errno.h"
+
 #include "bsp_rs485.h"
 
 /**
@@ -32,8 +34,20 @@ static int RS485Serial_Send(struct UART_Device *pDev, uint8_t *datas, uint32_t l
  */
 static int RS485Serial_RecvByte(struct UART_Device *pDev, uint8_t *pData, int timeout)
 {
+    int ret;
+
     (void)pDev;
-    return BSP_Rs485_RecvByte(pData, (uint32_t)timeout);
+    ret = BSP_Rs485_RecvByte(pData, (uint32_t)timeout);
+    if (ret == 0) {
+        return 0;
+    }
+
+    /*
+     * BSP 层保留了 HAL_TIMEOUT 语义。这里转换成 libmodbus 约定的 errno，
+     * 这样总线层才能把超时和普通 UART/IO 错误区分开。
+     */
+    errno = (ret == -2) ? ETIMEDOUT : EIO;
+    return -1;
 }
 
 /**

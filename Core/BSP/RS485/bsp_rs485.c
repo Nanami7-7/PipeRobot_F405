@@ -90,19 +90,27 @@ int BSP_Rs485_SendString(const char *str)
 
 int BSP_Rs485_RecvByte(uint8_t *data, uint32_t timeout_ms)
 {
-    int ret = -1;
+    HAL_StatusTypeDef status;
 
     if (data == NULL) {
         return -1;
     }
 
     rs485_lock();
-    if (HAL_UART_Receive(&BSP_RS485_UART_HANDLE, data, 1U, timeout_ms) == HAL_OK) {
-        ret = 0;
-    }
+    status = HAL_UART_Receive(&BSP_RS485_UART_HANDLE, data, 1U, timeout_ms);
     rs485_unlock();
 
-    return ret;
+    /*
+     * 上层需要区分“等待超时”和“UART 硬件错误”。-2 专门表示超时，
+     * 由 libmodbus 适配层转换为 ETIMEDOUT，避免所有错误都被误报成 EIO。
+     */
+    if (status == HAL_OK) {
+        return 0;
+    }
+    if (status == HAL_TIMEOUT) {
+        return -2;
+    }
+    return -1;
 }
 
 int BSP_Rs485_Flush(void)

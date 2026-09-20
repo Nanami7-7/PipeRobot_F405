@@ -191,7 +191,13 @@ static ssize_t _modbus_rtu_recv(modbus_t *ctx, uint8_t *rsp, int rsp_length, int
 		return 1;
     else
     {
-		errno = EIO;
+        /*
+         * UART 适配层可能已经将 HAL_TIMEOUT 映射为 ETIMEDOUT。
+         * 保留该错误码，调用者才能使用配置的响应/字节超时进行诊断。
+         */
+        if (errno != ETIMEDOUT) {
+            errno = EIO;
+        }
 		return -1;
     }
 }
