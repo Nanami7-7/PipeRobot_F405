@@ -102,9 +102,13 @@ int modbus_bus_init(struct modbus_bus *bus,
     }
 
     /*
-     * libmodbus 的超时必须在连接前设置。响应超时控制整笔 RTU 请求，
-     * 字节超时控制已经收到首字节后，帧内相邻字节之间允许的最大间隔。
-     * 这些值以微秒传给 libmodbus，底层 UART 适配层再转换为毫秒。
+     * libmodbus 的超时必须在连接前设置。响应超时用于等待首字节，
+     * 字节超时用于收到首字节后判断帧内相邻字节的最大间隔。
+     * 19200、8N1 时一个字符约 0.52 ms，3.5 个字符间隔约 1.82 ms；
+     * 当前 5 ms 字节超时为总线抖动预留了余量，但不会把异常长帧
+     * 无限期地当作同一帧接收。配置宏的单位是毫秒，libmodbus
+     * set_*_timeout() 的第二个时间参数是微秒，因此这里乘以 1000。
+     * UART 适配层接收到的 timeout 又是毫秒，不能在此处传 FreeRTOS tick。
      */
     if (modbus_set_response_timeout(
             bus->ctx, 0U, BSP_RS485_MODBUS_RESPONSE_TIMEOUT_MS * 1000U) < 0 ||

@@ -94,16 +94,30 @@ void _error_print(modbus_t *ctx, const char *context)
 
 static void _sleep_response_timeout(modbus_t *ctx)
 {
-    /* Response timeout is always positive */
+    /*
+     * response_timeout 的单位是 timeval（秒和微秒），而 FreeRTOS
+     * vTaskDelay() 的参数是 tick，不能直接传入微秒或毫秒数。
+     */
 #ifdef _WIN32
     /* usleep doesn't exist on Windows */
-    Sleep((ctx->response_timeout.tv_sec * 1000) + (ctx->response_timeout.tv_usec / 1000));
+    Sleep((ctx->response_timeout.tv_sec * 1000) +
+          (ctx->response_timeout.tv_usec / 1000));
 #else
-    /* usleep source code */
-	vTaskDelay(ctx->response_timeout.tv_sec / 1000 + ctx->response_timeout.tv_usec * 1000);
-//    while (nanosleep(&request, &remaining) == -1 && errno == EINTR) {
-//        request = remaining;
-//    }
+    uint32_t delay_ms =
+        (uint32_t)ctx->response_timeout.tv_sec * 1000U +
+        (uint32_t)ctx->response_timeout.tv_usec / 1000U;
+    TickType_t delay_ticks;
+
+    if (delay_ms == 0U) {
+        return;
+    }
+
+    delay_ticks = pdMS_TO_TICKS(delay_ms);
+    if (delay_ticks == 0U) {
+        /* 即使系统 tick 较慢，也至少让出一次调度。 */
+        delay_ticks = 1U;
+    }
+    vTaskDelay(delay_ticks);
 #endif
 }
 
@@ -349,7 +363,6 @@ compute_data_length_after_meta(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
 int _modbus_receive_msg(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
 {
     int rc;
-    fd_set rset;
     struct timeval tv;
     struct timeval *p_tv;
     unsigned int length_to_read;
@@ -373,10 +386,6 @@ int _modbus_receive_msg(modbus_t *ctx, uint8_t *msg, msg_type_t msg_type)
         }
         return -1;
     }
-
-    /* Add a file descriptor to the set */
-    //FD_ZERO(&rset);
-    //FD_SET(ctx->s, &rset);
 
     /* We need to analyse the message step by step.  At the first step, we want
      * to reach the function code because all packets contain this
