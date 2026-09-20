@@ -25,7 +25,6 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "bsp_rs485.h"
 #include "motors.h"
 /* USER CODE END Includes */
 
@@ -84,7 +83,7 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-  BSP_Rs485_Init();
+  /* Board 层负责 RS485、Modbus 和三个电机的统一初始化。 */
   if (motors_board_init() != MOTOR_OK) {
     Error_Handler();
   }

@@ -8,6 +8,7 @@
 #include "motors.h"
 
 #include <stdbool.h>
+#include "bsp_rs485.h"
 #include "bsp_rs485_conf.h"
 #include "modbus_bus.h"
 #include "motor_era.h"
@@ -71,7 +72,19 @@ int motors_board_init(void)
     int ret;
     if (g_motor_stepper_1 != NULL || g_motor_stepper_2 != NULL || g_motor_era != NULL) return MOTOR_OK;
     motors_unpublish();
-    /* 三个从站共用 UART3/RS485；所有设备必须预先配置为同一波特率和帧格式。 */
+    /*
+     * Board 层统一拥有 RS485/Modbus 初始化权，避免 FreeRTOS 和 Board
+     * 分别初始化同一个 UART。BSP 会真实校验并配置 USART3 的 19200 8N1。
+     */
+    ret = BSP_Rs485_Init(BSP_RS485_MODBUS_BAUD, BSP_RS485_MODBUS_PARITY,
+                         BSP_RS485_MODBUS_DATA_BITS,
+                         BSP_RS485_MODBUS_STOP_BITS);
+    if (ret != BSP_RS485_OK) {
+        motors_cleanup();
+        return (ret == BSP_RS485_ERR_INVALID) ? MOTOR_ERR_INVALID : MOTOR_ERR_IO;
+    }
+
+    /* 三个从站共用 UART3/RS485；所有设备必须使用同一波特率和帧格式。 */
     ret = modbus_bus_init(&s_modbus_bus, BSP_RS485_DEVICE_NAME,
                           (int)BSP_RS485_MODBUS_BAUD, BSP_RS485_MODBUS_PARITY,
                           BSP_RS485_MODBUS_DATA_BITS, BSP_RS485_MODBUS_STOP_BITS);

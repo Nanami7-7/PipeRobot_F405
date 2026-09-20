@@ -271,13 +271,20 @@ static int _modbus_rtu_check_integrity(modbus_t *ctx, uint8_t *msg, const int ms
 /* POSIX */
 static int _modbus_rtu_connect(modbus_t *ctx)
 {
-	/* 使用usb/UART2/UART4的UART_Device来初始化设备 */
+    /* 通过 UART_Device 初始化实际串口，并把失败返回给 modbus_connect。 */
     modbus_rtu_t *ctx_rtu = ctx->backend_data;
-	struct UART_Device *pdev = ctx_rtu->dev;
+    struct UART_Device *pdev = ctx_rtu->dev;
 
-	pdev->Init(pdev, ctx_rtu->baud, ctx_rtu->parity, ctx_rtu->data_bit, ctx_rtu->stop_bit);
-	
-    ctx->s = 1; //open(ctx_rtu->device, flags);
+    if (pdev->Init(pdev, ctx_rtu->baud, ctx_rtu->parity,
+                   ctx_rtu->data_bit, ctx_rtu->stop_bit) != 0) {
+        /* 适配层应设置更具体的 errno；若没有设置则统一按 I/O 失败处理。 */
+        if (errno == 0) {
+            errno = EIO;
+        }
+        return -1;
+    }
+
+    ctx->s = 1; /* open(ctx_rtu->device, flags); */
     return 0;
 }
 
