@@ -31,13 +31,13 @@ struct motor_base *g_motor_stepper_2;
 struct motor_base *g_motor_era;
 
 static struct motor_board_config s_stepper_1_config = {
-    .name = "stepper-1", .slave_id = MOTOR_STEPPER_1_SLAVE_ID, .bus = &s_modbus_bus
+    .name = "stepper-1", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_1_SLAVE_ID }
 };
 static struct motor_board_config s_stepper_2_config = {
-    .name = "stepper-2", .slave_id = MOTOR_STEPPER_2_SLAVE_ID, .bus = &s_modbus_bus
+    .name = "stepper-2", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_2_SLAVE_ID }
 };
 static struct motor_board_config s_era_config = {
-    .name = "era-motor", .slave_id = MOTOR_ERA_SLAVE_ID, .bus = &s_modbus_bus
+    .name = "era-motor", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_ERA_SLAVE_ID }
 };
 
 /* 先撤销发布，再执行清理，确保失败回滚期间上层不会拿到悬空句柄。 */
@@ -78,19 +78,19 @@ int motors_board_init(void)
     if (ret != MODBUS_BUS_OK) { motors_cleanup(); return motors_map_bus_error(ret); }
     s_bus_initialized = true;
     ret = motor_stepper_init(&s_motor_stepper_1, s_stepper_1_config.name,
-                             s_stepper_1_config.bus, s_stepper_1_config.slave_id);
+                             &s_stepper_1_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_1.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     s_stepper_1_initialized = true;
     ret = motor_stepper_init(&s_motor_stepper_2, s_stepper_2_config.name,
-                             s_stepper_2_config.bus, s_stepper_2_config.slave_id);
+                             &s_stepper_2_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_2.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     s_stepper_2_initialized = true;
     ret = motor_era_init(&s_motor_era, s_era_config.name,
-                         s_era_config.bus, s_era_config.slave_id);
+                         &s_era_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_era.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }

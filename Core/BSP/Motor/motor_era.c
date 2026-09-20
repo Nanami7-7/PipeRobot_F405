@@ -42,17 +42,17 @@ static int era_map_bus_error(int ret)
 }
 static int era_write(struct motor_era *self, uint16_t reg, uint16_t value)
 {
-    return era_map_bus_error(modbus_bus_write_register(self->bus, self->base.slave_id, reg, value));
+    return era_map_bus_error(modbus_bus_write_register(self->endpoint.bus, self->endpoint.slave_id, reg, value));
 }
 static int era_read(struct motor_era *self, uint16_t reg, uint16_t *value)
 {
-    return era_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
+    return era_map_bus_error(modbus_bus_read_holding(self->endpoint.bus, self->endpoint.slave_id, reg, value, 1U));
 }
 /* YZ-AIM 的位置字序为低字在前，读取后再按手册顺序组合成有符号 32 位值。 */
 static int era_read_position(struct motor_era *self, int32_t *position)
 {
     uint16_t words[2];
-    int ret = era_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id,
+    int ret = era_map_bus_error(modbus_bus_read_holding(self->endpoint.bus, self->endpoint.slave_id,
                                                          ERA_REG_POSITION_LOW, words, 2U));
     if (ret == MOTOR_OK) {
         /* 手册明确规定 0x16 为低 16 位、0x17 为高 16 位。 */
@@ -72,21 +72,21 @@ static int era_raw_position(struct motor_era *self, uint8_t function, int32_t po
     payload[2] = (uint8_t)(raw >> 8);
     payload[3] = (uint8_t)raw;
     memset(&request, 0, sizeof(request));
-    request.slave_id = self->base.slave_id;
+    request.slave_id = self->endpoint.slave_id;
     request.function_code = function;
     request.request_data = payload;
     request.request_length = sizeof(payload);
     request.response_data = response;
     request.response_capacity = sizeof(response);
     /* 0x78/0x7B 不是标准寄存器读写，必须走完整原始事务。 */
-    return era_map_bus_error(modbus_bus_raw_transaction(self->bus, &request));
+    return era_map_bus_error(modbus_bus_raw_transaction(self->endpoint.bus, &request));
 }
 
 /* 公共初始化回调只确认总线可用，不提前修改使能或运行状态。 */
 static int era_init_op(struct motor_base *me)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
-    return modbus_bus_is_initialized(self->bus) ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
+    return modbus_bus_is_initialized(self->endpoint.bus) ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
 }
 static int era_enable(struct motor_base *me)
 {
@@ -274,7 +274,7 @@ static const struct motor_config_ops era_config_ops = {
 
 /* 创建时代电机对象并绑定共享总线，寄存器访问仍由 ops 回调完成。 */
 int motor_era_init(struct motor_era *motor, const char *name,
-                   struct modbus_bus *bus, uint8_t slave_id)
+                   const struct motor_modbus_endpoint *endpoint)
 {
     uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
                     MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
@@ -284,9 +284,9 @@ int motor_era_init(struct motor_era *motor, const char *name,
                     MOTOR_CAP_HOME | MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_CURRENT |
                     MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
                     MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_CUSTOM_FUNCTION;
-    if (motor == NULL || name == NULL || bus == NULL) return MOTOR_ERR_INVALID;
+    if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
-    motor->bus = bus;
-    return motor_base_init(&motor->base, name, slave_id, caps, &era_ops,
+    motor->endpoint = *endpoint;
+    return motor_base_init(&motor->base, name, caps, &era_ops,
                            &era_motion_ops, &era_feedback_ops, &era_config_ops);
 }

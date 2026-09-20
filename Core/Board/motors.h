@@ -10,15 +10,14 @@
 
 #include <stdint.h>
 #include "motor_base.h"
+#include "motor_modbus.h"
 
-struct modbus_bus;
 
 /* Board 层集中保存实例身份；寄存器映射仍由具体驱动维护。 */
 /* 板级配置只保存实例身份和总线归属，不复制设备寄存器映射。 */
 struct motor_board_config {
     const char *name;
-    uint8_t slave_id;
-    struct modbus_bus *bus;
+    struct motor_modbus_endpoint endpoint;
 };
 
 #ifdef __cplusplus

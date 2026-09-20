@@ -129,7 +129,6 @@ struct motor_config_ops {
 
 struct motor_base {
     const char *name;
-    uint8_t slave_id;
     uint32_t capabilities;
     const struct motor_ops *ops;
     const struct motor_motion_ops *motion_ops;
@@ -143,7 +142,7 @@ struct motor_base {
     int last_error;
 };
 
-int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
+int motor_base_init(struct motor_base *me, const char *name,
                     uint32_t capabilities, const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
                     const struct motor_feedback_ops *feedback_ops,

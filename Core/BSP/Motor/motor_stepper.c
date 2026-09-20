@@ -49,25 +49,25 @@ static int stepper_map_bus_error(int ret)
 }
 static int stepper_write(struct motor_stepper *self, uint16_t reg, uint16_t value)
 {
-    return stepper_map_bus_error(modbus_bus_write_register(self->bus, self->base.slave_id, reg, value));
+    return stepper_map_bus_error(modbus_bus_write_register(self->endpoint.bus, self->endpoint.slave_id, reg, value));
 }
 static int stepper_read(struct motor_stepper *self, uint16_t reg, uint16_t *value)
 {
-    return stepper_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
+    return stepper_map_bus_error(modbus_bus_read_holding(self->endpoint.bus, self->endpoint.slave_id, reg, value, 1U));
 }
 /* PMC006B6 的 32 位量按显式高低字地址写入，避免依赖内存字节序。 */
 static int stepper_write_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t value)
 {
     uint16_t words[2];
     motor_modbus_s32_to_words(value, &words[0], &words[1]);
-    return stepper_map_bus_error(modbus_bus_write_registers(self->bus, self->base.slave_id,
+    return stepper_map_bus_error(modbus_bus_write_registers(self->endpoint.bus, self->endpoint.slave_id,
                                                              map->high_reg, words, 2U));
 }
 /* 只有读取成功后才更新调用者输出和驱动缓存。 */
 static int stepper_read_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t *value)
 {
     uint16_t words[2];
-    int ret = stepper_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id,
+    int ret = stepper_map_bus_error(modbus_bus_read_holding(self->endpoint.bus, self->endpoint.slave_id,
                                                              map->high_reg, words, 2U));
     if (ret == MOTOR_OK) *value = motor_modbus_s32_from_words(words[0], words[1]);
     return ret;
@@ -91,7 +91,7 @@ static int stepper_check_i32(int64_t value, int32_t *out)
 static int stepper_init_op(struct motor_base *me)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    return modbus_bus_is_initialized(self->bus) ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
+    return modbus_bus_is_initialized(self->endpoint.bus) ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
 }
 static int stepper_enable(struct motor_base *me)
 {
@@ -250,7 +250,7 @@ static const struct motor_config_ops stepper_config_ops = {
 
 /* 组装对象、能力位和四组 ops；不在构造阶段发布全局句柄。 */
 int motor_stepper_init(struct motor_stepper *motor, const char *name,
-                       struct modbus_bus *bus, uint8_t slave_id)
+                       const struct motor_modbus_endpoint *endpoint)
 {
     uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
                     MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
@@ -259,9 +259,9 @@ int motor_stepper_init(struct motor_stepper *motor, const char *name,
                     MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
                     MOTOR_CAP_SET_DECELERATION | MOTOR_CAP_CLEAR_FAULT |
                     MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS;
-    if (motor == NULL || name == NULL || bus == NULL) return MOTOR_ERR_INVALID;
+    if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
-    motor->bus = bus;
-    return motor_base_init(&motor->base, name, slave_id, caps, &stepper_ops,
+    motor->endpoint = *endpoint;
+    return motor_base_init(&motor->base, name, caps, &stepper_ops,
                            &stepper_motion_ops, &stepper_feedback_ops, &stepper_config_ops);
 }

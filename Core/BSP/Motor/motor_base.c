@@ -28,7 +28,7 @@ static int motor_check(struct motor_base *me)
 }
 
 /* 仅初始化公共字段，不在此处访问设备；实际硬件初始化由 ops->init 完成。 */
-int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
+int motor_base_init(struct motor_base *me, const char *name,
                     uint32_t capabilities, const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
                     const struct motor_feedback_ops *feedback_ops,
@@ -39,7 +39,6 @@ int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
     }
 
     me->name = name;
-    me->slave_id = slave_id;
     me->capabilities = capabilities;
     me->ops = ops;
     me->motion_ops = motion_ops;

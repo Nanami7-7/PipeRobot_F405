@@ -12,14 +12,13 @@
 #include "motor_base.h"
 #include "motor_modbus.h"
 
-struct modbus_bus;
 
 /* PMC006B6 的具体对象：公共基类必须放在首成员，便于 container_of 转换。 */
 struct motor_stepper {
     /* 公共基类句柄和 ops 表。 */
     struct motor_base base;
-    /* 与其他设备共享的 Modbus RTU 总线，不直接保存 UART 句柄。 */
-    struct modbus_bus *bus;
+    /* Modbus 通信端点：共享总线对象和本设备从站地址。 */
+    struct motor_modbus_endpoint endpoint;
     /* 最近一次确认成功的速度缓存，单位为 PMC006B6 原生 pps。 */
     int32_t cached_velocity;
     /* 最近一次确认成功的位置缓存，单位为控制器原生位置计数。 */
@@ -29,6 +28,6 @@ struct motor_stepper {
 };
 
 int motor_stepper_init(struct motor_stepper *motor, const char *name,
-                       struct modbus_bus *bus, uint8_t slave_id);
+                       const struct motor_modbus_endpoint *endpoint);
 
 #endif /* MOTOR_STEPPER_H */

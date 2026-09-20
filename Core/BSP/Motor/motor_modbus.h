@@ -9,6 +9,17 @@
 
 #include <stdint.h>
 
+struct modbus_bus;
+
+/*
+ * Modbus 设备端点：总线对象和从站地址属于通信端点，
+ * 不属于所有电机都必须具备的 motor_base 公共属性。
+ */
+struct motor_modbus_endpoint {
+    struct modbus_bus *bus;
+    uint8_t slave_id;
+};
+
 /* 32 位寄存器映射显式记录高低字地址，避免依赖裸指针和 MCU 字节序。 */
 struct motor_register32 {
     uint16_t high_reg;

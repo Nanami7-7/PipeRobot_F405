@@ -10,15 +10,15 @@
 
 #include <stdint.h>
 #include "motor_base.h"
+#include "motor_modbus.h"
 
-struct modbus_bus;
 
 /* 时代电机具体对象；专用缓存不放入公共 motor_base，避免污染基类。 */
 struct motor_era {
     /* 公共基类句柄和分组 ops 表。 */
     struct motor_base base;
-    /* 共享的 Modbus RTU 总线对象。 */
-    struct modbus_bus *bus;
+    /* Modbus 通信端点：共享总线对象和本设备从站地址。 */
+    struct motor_modbus_endpoint endpoint;
     /* 最近一次确认成功的速度，单位为手册规定的 r/min。 */
     int32_t cached_velocity;
     /* 最近一次确认成功的多圈位置/脉冲计数。 */
@@ -28,7 +28,7 @@ struct motor_era {
 };
 
 int motor_era_init(struct motor_era *motor, const char *name,
-                   struct modbus_bus *bus, uint8_t slave_id);
+                   const struct motor_modbus_endpoint *endpoint);
 
 /* 时代电机专用功能：参数仍使用手册规定的设备原生值。 */
 int motor_era_set_special_function(struct motor_era *motor, uint32_t function);
