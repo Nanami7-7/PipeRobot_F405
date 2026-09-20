@@ -11,49 +11,60 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "FreeRTOS.h"
+#include "semphr.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct motor_base;
 
+/* 电机对象锁的最长等待时间，避免调用者永久阻塞。 */
+#ifndef MOTOR_OBJECT_LOCK_TIMEOUT_MS
+#define MOTOR_OBJECT_LOCK_TIMEOUT_MS 100U
+#endif
+
 /* 公共能力位：只描述上层可以安全调用的能力。 */
-#define MOTOR_CAP_ENABLE              (1UL << 0)
-#define MOTOR_CAP_DISABLE             (1UL << 1)
-#define MOTOR_CAP_STOP                (1UL << 2)
-#define MOTOR_CAP_QUICK_STOP          (1UL << 3)
-#define MOTOR_CAP_MOVE_RELATIVE       (1UL << 4)
-#define MOTOR_CAP_MOVE_ABSOLUTE       (1UL << 5)
-#define MOTOR_CAP_SET_VELOCITY        (1UL << 6)
-#define MOTOR_CAP_GET_VELOCITY        (1UL << 7)
-#define MOTOR_CAP_GET_POSITION        (1UL << 8)
+#define MOTOR_CAP_ENABLE               (1UL << 0)
+#define MOTOR_CAP_DISABLE              (1UL << 1)
+#define MOTOR_CAP_STOP                 (1UL << 2)
+#define MOTOR_CAP_QUICK_STOP           (1UL << 3)
+#define MOTOR_CAP_MOVE_RELATIVE        (1UL << 4)
+#define MOTOR_CAP_MOVE_ABSOLUTE        (1UL << 5)
+#define MOTOR_CAP_SET_VELOCITY         (1UL << 6)
+#define MOTOR_CAP_GET_VELOCITY         (1UL << 7)
+#define MOTOR_CAP_GET_POSITION         (1UL << 8)
 #define MOTOR_CAP_GET_ENCODER_POSITION (1UL << 9)
-#define MOTOR_CAP_SET_ACCELERATION    (1UL << 10)
-#define MOTOR_CAP_SET_DECELERATION    (1UL << 11)
-#define MOTOR_CAP_HOME                (1UL << 12)
-#define MOTOR_CAP_GET_ALARM           (1UL << 13)
-#define MOTOR_CAP_GET_CURRENT         (1UL << 14)
-#define MOTOR_CAP_GET_TEMPERATURE     (1UL << 15)
-#define MOTOR_CAP_SET_MODE            (1UL << 16)
-#define MOTOR_CAP_GET_MODE            (1UL << 17)
-#define MOTOR_CAP_SAVE_PARAMETERS     (1UL << 18)
-#define MOTOR_CAP_CUSTOM_FUNCTION     (1UL << 19)
-#define MOTOR_CAP_RESET               (1UL << 20)
-#define MOTOR_CAP_CLEAR_FAULT         (1UL << 21)
+#define MOTOR_CAP_SET_ACCELERATION     (1UL << 10)
+#define MOTOR_CAP_SET_DECELERATION     (1UL << 11)
+#define MOTOR_CAP_HOME                 (1UL << 12)
+#define MOTOR_CAP_GET_ALARM            (1UL << 13)
+#define MOTOR_CAP_GET_CURRENT          (1UL << 14)
+#define MOTOR_CAP_GET_TEMPERATURE      (1UL << 15)
+#define MOTOR_CAP_SET_MODE             (1UL << 16)
+#define MOTOR_CAP_GET_MODE             (1UL << 17)
+#define MOTOR_CAP_SAVE_PARAMETERS      (1UL << 18)
+#define MOTOR_CAP_CUSTOM_FUNCTION      (1UL << 19)
+#define MOTOR_CAP_RESET                (1UL << 20)
+#define MOTOR_CAP_CLEAR_FAULT          (1UL << 21)
+#define MOTOR_CAP_GET_STATUS           (1UL << 22)
+#define MOTOR_CAP_READ_PARAMETER       (1UL << 23)
+#define MOTOR_CAP_WRITE_PARAMETER      (1UL << 24)
 
 /* 反馈字段有效性标志：只有对应数据确实读取成功时才能置位。 */
-#define MOTOR_STATUS_VALID_POSITION       (1UL << 0)
-#define MOTOR_STATUS_VALID_VELOCITY       (1UL << 1)
-#define MOTOR_STATUS_VALID_CURRENT        (1UL << 2)
-#define MOTOR_STATUS_VALID_TEMPERATURE    (1UL << 3)
-#define MOTOR_STATUS_VALID_ALARM          (1UL << 4)
+#define MOTOR_STATUS_VALID_POSITION    (1UL << 0)
+#define MOTOR_STATUS_VALID_VELOCITY    (1UL << 1)
+#define MOTOR_STATUS_VALID_CURRENT     (1UL << 2)
+#define MOTOR_STATUS_VALID_TEMPERATURE (1UL << 3)
+#define MOTOR_STATUS_VALID_ALARM       (1UL << 4)
 
 /* 设备状态标志：描述设备状态，不与反馈数据是否有效混用。 */
-#define MOTOR_STATE_ENABLED               (1UL << 0)
-#define MOTOR_STATE_RUNNING               (1UL << 1)
-#define MOTOR_STATE_TARGET_REACHED        (1UL << 2)
-#define MOTOR_STATE_FAULT                 (1UL << 3)
-#define MOTOR_STATE_BUSY                  (1UL << 4)
+#define MOTOR_STATE_ENABLED            (1UL << 0)
+#define MOTOR_STATE_RUNNING            (1UL << 1)
+#define MOTOR_STATE_TARGET_REACHED     (1UL << 2)
+#define MOTOR_STATE_FAULT              (1UL << 3)
+#define MOTOR_STATE_BUSY               (1UL << 4)
 
 /* 统一错误语义，驱动层不得把总线错误误报为成功。 */
 enum motor_result {
@@ -87,6 +98,7 @@ struct motor_status {
 
 /* 公共生命周期和安全操作。 */
 struct motor_ops {
+    /* init 是必选回调；motor_base_init 会检查其它能力与回调是否一致。 */
     int (*init)(struct motor_base *me);
     int (*deinit)(struct motor_base *me);
     int (*enable)(struct motor_base *me);
@@ -135,11 +147,14 @@ struct motor_base {
     const struct motor_feedback_ops *feedback_ops;
     const struct motor_config_ops *config_ops;
 
+    /* 这些字段是软件影子状态，不代表设备实时反馈。 */
     bool is_initialized;
-    /* 软件影子状态：只表示最近一次成功下发的命令，不代表实时反馈。 */
     bool commanded_enabled;
-    bool commanded_running;
+    bool motion_requested;
     int last_error;
+
+    /* 每个电机对象独立加锁，锁覆盖完整驱动操作和缓存更新。 */
+    SemaphoreHandle_t mutex;
 };
 
 int motor_base_init(struct motor_base *me, const char *name,

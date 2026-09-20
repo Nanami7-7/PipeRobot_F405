@@ -349,12 +349,12 @@ int motor_era_init(struct motor_era *motor, const char *name,
                     MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
                     MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
                     MOTOR_CAP_HOME | MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_CURRENT |
-                    MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
-                    MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_CUSTOM_FUNCTION;
+                    MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_GET_STATUS | MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                    MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER | MOTOR_CAP_CUSTOM_FUNCTION;
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
-    memset(motor, 0, sizeof(*motor));
     motor->endpoint = *endpoint;
     motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, caps, &era_ops,
                            &era_motion_ops, &era_feedback_ops, &era_config_ops);
 }
+

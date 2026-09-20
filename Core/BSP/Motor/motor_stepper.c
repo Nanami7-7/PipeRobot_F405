@@ -352,12 +352,12 @@ int motor_stepper_init(struct motor_stepper *motor, const char *name,
                     MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_GET_VELOCITY |
                     MOTOR_CAP_GET_POSITION | MOTOR_CAP_GET_ENCODER_POSITION |
                     MOTOR_CAP_SET_ACCELERATION | MOTOR_CAP_SET_DECELERATION |
-                    MOTOR_CAP_GET_ALARM | MOTOR_CAP_CLEAR_FAULT | MOTOR_CAP_SET_MODE |
-                    MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS;
+                    MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_STATUS | MOTOR_CAP_CLEAR_FAULT | MOTOR_CAP_SET_MODE |
+                    MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER;
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
-    memset(motor, 0, sizeof(*motor));
     motor->endpoint = *endpoint;
     motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, caps, &stepper_ops,
                            &stepper_motion_ops, &stepper_feedback_ops, &stepper_config_ops);
 }
+
