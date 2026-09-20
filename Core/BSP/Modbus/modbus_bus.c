@@ -17,7 +17,38 @@
 /* 将 libmodbus/底层 UART 的 errno 统一映射为总线层错误码。 */
 static int modbus_bus_map_error(void)
 {
-    return errno == ETIMEDOUT ? MODBUS_BUS_ERR_TIMEOUT : MODBUS_BUS_ERR_IO;
+    /*
+     * libmodbus 使用独立的错误码空间表示 Modbus 异常和协议错误。
+     * 这里统一转换为总线层错误，避免驱动层依赖 libmodbus 的 errno。
+     */
+    if (errno == EINVAL) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+    if (errno == ETIMEDOUT) {
+        return MODBUS_BUS_ERR_TIMEOUT;
+    }
+    if (errno == EMBBADCRC || errno == EMBBADDATA || errno == EMBBADEXC ||
+        errno == EMBUNKEXC || errno == EMBBADSLAVE) {
+        return MODBUS_BUS_ERR_PROTOCOL;
+    }
+    if (errno >= EMBXILFUN &&
+        errno < (EMBXILFUN + MODBUS_EXCEPTION_MAX - 1)) {
+        return MODBUS_BUS_ERR_DEVICE;
+    }
+
+    return MODBUS_BUS_ERR_IO;
+}
+
+/* RTU 从站地址 0 是广播地址，但广播请求没有响应，不能用于本接口。 */
+static bool modbus_bus_valid_slave(uint8_t slave_id)
+{
+    return slave_id >= 1U && slave_id <= 247U;
+}
+
+/* 原始事务要求普通功能码，异常功能码由总线层根据响应判断。 */
+static bool modbus_bus_valid_function(uint8_t function_code)
+{
+    return function_code >= 1U && function_code < 0x80U;
 }
 
 /* 锁的粒度覆盖完整事务，不能只锁发送或只锁接收。 */
@@ -202,7 +233,10 @@ int modbus_bus_write_registers(struct modbus_bus *bus,
     return ret;
 }
 
-/* 自定义功能码也必须经过统一的地址、功能码、异常响应和长度校验。 */
+/*
+ * 自定义功能码也必须经过统一的地址、功能码、异常响应和长度校验。
+ * request_data 不包含地址、功能码和 CRC；response_data 返回完整 RTU 帧。
+ */
 int modbus_bus_raw_transaction(struct modbus_bus *bus,
                                struct modbus_raw_request *request)
 {
@@ -211,41 +245,65 @@ int modbus_bus_raw_transaction(struct modbus_bus *bus,
     int ret;
 
     if (request == NULL || request->response_data == NULL ||
-        request->response_capacity == 0U || request->request_length >
-        (MODBUS_MAX_PDU_LENGTH - 1U)) return MODBUS_BUS_ERR_INVALID;
-    if (request->request_length > 0U && request->request_data == NULL)
+        request->response_capacity == 0U ||
+        !modbus_bus_valid_slave(request->slave_id) ||
+        !modbus_bus_valid_function(request->function_code) ||
+        request->request_length > (MODBUS_MAX_PDU_LENGTH - 1U)) {
         return MODBUS_BUS_ERR_INVALID;
+    }
+    if (request->request_length > 0U && request->request_data == NULL) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
 
     ret = modbus_bus_lock(bus);
-    if (ret != MODBUS_BUS_OK) return ret;
+    if (ret != MODBUS_BUS_OK) {
+        return ret;
+    }
+
+    /* 每次调用都先清零，避免失败后上层误用上一次响应长度。 */
     request->response_length = 0U;
     ret = modbus_bus_select_slave(bus, request->slave_id);
     if (ret == MODBUS_BUS_OK) {
         frame[0] = request->slave_id;
         frame[1] = request->function_code;
-        if (request->request_length > 0U)
-            (void)memcpy(&frame[2], request->request_data, request->request_length);
-        if (modbus_send_raw_request(bus->ctx, frame,
-                                     (int)(request->request_length + 2U)) < 0) {
+        if (request->request_length > 0U) {
+            (void)memcpy(&frame[2], request->request_data,
+                         request->request_length);
+        }
+
+        if (modbus_send_raw_request(
+                bus->ctx, frame, (int)(request->request_length + 2U)) < 0) {
             ret = modbus_bus_map_error();
         } else {
             int response_length = modbus_receive_confirmation(bus->ctx, response);
             if (response_length < 0) {
                 ret = modbus_bus_map_error();
-            } else if (response_length < 2 || response[0] != request->slave_id) {
+            } else if (response_length < 4 ||
+                       response[0] != request->slave_id) {
+                /* RTU 普通响应至少包含地址、功能码和两个 CRC 字节。 */
                 ret = MODBUS_BUS_ERR_PROTOCOL;
             } else if ((response[1] & 0x80U) != 0U) {
-                ret = MODBUS_BUS_ERR_DEVICE;
+                /* 异常响应必须对应本次请求的功能码，并包含异常码和 CRC。 */
+                if (response_length < 5 ||
+                    response[1] != (uint8_t)(request->function_code | 0x80U)) {
+                    ret = MODBUS_BUS_ERR_PROTOCOL;
+                } else {
+                    ret = MODBUS_BUS_ERR_DEVICE;
+                }
             } else if (response[1] != request->function_code) {
                 ret = MODBUS_BUS_ERR_PROTOCOL;
             } else if ((uint16_t)response_length > request->response_capacity) {
                 ret = MODBUS_BUS_ERR_INVALID;
             } else {
-                (void)memcpy(request->response_data, response, (size_t)response_length);
+                /* CRC 已由 libmodbus 的 RTU 后端校验，这里复制完整响应帧。 */
+                (void)memcpy(request->response_data, response,
+                             (size_t)response_length);
                 request->response_length = (uint16_t)response_length;
             }
         }
     }
+
+    /* 无论发送、接收还是协议校验如何结束，都必须释放整笔事务的锁。 */
     modbus_bus_unlock(bus);
     return ret;
 }
