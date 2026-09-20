@@ -10,70 +10,164 @@ extern "C" {
 
 struct motor_base;
 
-/** Optional capabilities advertised by a concrete motor driver. */
-#define MOTOR_CAP_RESET        (1UL << 0)
-#define MOTOR_CAP_ENABLE       (1UL << 1)
-#define MOTOR_CAP_DISABLE      (1UL << 2)
-#define MOTOR_CAP_START        (1UL << 3)
-#define MOTOR_CAP_STOP         (1UL << 4)
-#define MOTOR_CAP_SPEED        (1UL << 5)
-#define MOTOR_CAP_MODE         (1UL << 6)
+/* 公共能力位：只描述上层可以安全调用的能力。 */
+#define MOTOR_CAP_ENABLE              (1UL << 0)
+#define MOTOR_CAP_DISABLE             (1UL << 1)
+#define MOTOR_CAP_STOP                (1UL << 2)
+#define MOTOR_CAP_QUICK_STOP          (1UL << 3)
+#define MOTOR_CAP_MOVE_RELATIVE       (1UL << 4)
+#define MOTOR_CAP_MOVE_ABSOLUTE       (1UL << 5)
+#define MOTOR_CAP_SET_VELOCITY        (1UL << 6)
+#define MOTOR_CAP_GET_VELOCITY        (1UL << 7)
+#define MOTOR_CAP_GET_POSITION        (1UL << 8)
+#define MOTOR_CAP_GET_ENCODER_POSITION (1UL << 9)
+#define MOTOR_CAP_SET_ACCELERATION    (1UL << 10)
+#define MOTOR_CAP_SET_DECELERATION    (1UL << 11)
+#define MOTOR_CAP_HOME                (1UL << 12)
+#define MOTOR_CAP_GET_ALARM           (1UL << 13)
+#define MOTOR_CAP_GET_CURRENT         (1UL << 14)
+#define MOTOR_CAP_GET_TEMPERATURE     (1UL << 15)
+#define MOTOR_CAP_SET_MODE            (1UL << 16)
+#define MOTOR_CAP_GET_MODE            (1UL << 17)
+#define MOTOR_CAP_SAVE_PARAMETERS     (1UL << 18)
+#define MOTOR_CAP_CUSTOM_FUNCTION     (1UL << 19)
+#define MOTOR_CAP_RESET               (1UL << 20)
+#define MOTOR_CAP_CLEAR_FAULT         (1UL << 21)
 
+/* 状态字段有效性标志；没有对应硬件反馈时不能伪造数值。 */
+#define MOTOR_STATUS_VALID_POSITION       (1UL << 0)
+#define MOTOR_STATUS_VALID_VELOCITY       (1UL << 1)
+#define MOTOR_STATUS_VALID_CURRENT        (1UL << 2)
+#define MOTOR_STATUS_VALID_TEMPERATURE    (1UL << 3)
+#define MOTOR_STATUS_VALID_ALARM          (1UL << 4)
+#define MOTOR_STATUS_TARGET_REACHED       (1UL << 5)
+#define MOTOR_STATUS_FAULT                (1UL << 6)
+#define MOTOR_STATUS_BUSY                 (1UL << 7)
+
+/* 统一错误语义，驱动层不得把总线错误误报为成功。 */
 enum motor_result {
     MOTOR_OK = 0,
     MOTOR_ERR_INVALID = -1,
-    MOTOR_ERR_IO = -2,
-    MOTOR_ERR_TIMEOUT = -3,
-    MOTOR_ERR_PROTOCOL = -4,
-    MOTOR_ERR_NOT_INITIALIZED = -5,
-    MOTOR_ERR_NOT_IMPLEMENTED = -6,
+    MOTOR_ERR_NOT_INITIALIZED = -2,
+    MOTOR_ERR_NOT_IMPLEMENTED = -3,
+    MOTOR_ERR_TIMEOUT = -4,
+    MOTOR_ERR_IO = -5,
+    MOTOR_ERR_PROTOCOL = -6,
+    MOTOR_ERR_DEVICE = -7,
+    MOTOR_ERR_BUSY = -8,
+    MOTOR_ERR_RANGE = -9,
+    MOTOR_ERR_FAULT = -10,
 };
 
+struct motor_status {
+    uint32_t flags;
+    uint32_t alarm_code;
+    int64_t position;
+    int32_t velocity;
+    int32_t current;
+    int32_t temperature;
+    bool enabled;
+    bool running;
+    bool target_reached;
+};
+
+/* 公共生命周期和安全操作。 */
 struct motor_ops {
     int (*init)(struct motor_base *me);
     int (*deinit)(struct motor_base *me);
-    int (*reset)(struct motor_base *me);
     int (*enable)(struct motor_base *me);
     int (*disable)(struct motor_base *me);
-    int (*start)(struct motor_base *me);
     int (*stop)(struct motor_base *me);
-    int (*set_speed)(struct motor_base *me, int32_t value);
-    int (*get_speed)(struct motor_base *me, int32_t *value);
-    int (*set_mode)(struct motor_base *me, uint32_t mode);
-    int (*get_mode)(struct motor_base *me, uint32_t *mode);
+    int (*quick_stop)(struct motor_base *me);
+    int (*reset)(struct motor_base *me);
+    int (*clear_fault)(struct motor_base *me);
+    int (*get_status)(struct motor_base *me, struct motor_status *status);
 };
 
-/** Common identity, capability and runtime state shared by all motors. */
+/* 运动意图接口，参数使用具体设备的原生单位。 */
+struct motor_motion_ops {
+    int (*move_relative)(struct motor_base *me, int64_t position);
+    int (*move_absolute)(struct motor_base *me, int64_t position);
+    int (*set_velocity)(struct motor_base *me, int32_t velocity);
+    int (*get_velocity)(struct motor_base *me, int32_t *velocity);
+    int (*set_acceleration)(struct motor_base *me, uint32_t acceleration);
+    int (*set_deceleration)(struct motor_base *me, uint32_t deceleration);
+    int (*halt)(struct motor_base *me);
+    int (*quick_stop)(struct motor_base *me);
+    int (*home)(struct motor_base *me);
+};
+
+/* 反馈接口；字段不可用时由驱动通过 flags 明确标记。 */
+struct motor_feedback_ops {
+    int (*get_position)(struct motor_base *me, int64_t *position);
+    int (*get_encoder_position)(struct motor_base *me, int64_t *position);
+    int (*get_velocity)(struct motor_base *me, int32_t *velocity);
+    int (*get_current)(struct motor_base *me, int32_t *current);
+    int (*get_temperature)(struct motor_base *me, int32_t *temperature);
+    int (*get_alarm)(struct motor_base *me, uint32_t *alarm);
+    int (*get_status)(struct motor_base *me, struct motor_status *status);
+};
+
+/* 参数配置接口，不把设备专属参数强行塞入公共 motor_ops。 */
+struct motor_config_ops {
+    int (*set_mode)(struct motor_base *me, uint32_t mode);
+    int (*get_mode)(struct motor_base *me, uint32_t *mode);
+    int (*save_parameters)(struct motor_base *me);
+    int (*read_parameter)(struct motor_base *me, uint16_t address, uint32_t *value);
+    int (*write_parameter)(struct motor_base *me, uint16_t address, uint32_t value);
+};
+
 struct motor_base {
-    const struct motor_ops *ops;
     const char *name;
     uint8_t slave_id;
     uint32_t capabilities;
+    const struct motor_ops *ops;
+    const struct motor_motion_ops *motion_ops;
+    const struct motor_feedback_ops *feedback_ops;
+    const struct motor_config_ops *config_ops;
     bool is_initialized;
     bool is_enabled;
     bool is_running;
     int last_error;
 };
 
-int motor_base_init(struct motor_base *me,
-                    const char *name,
-                    uint8_t slave_id,
-                    uint32_t capabilities,
-                    const struct motor_ops *ops);
-
+int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
+                    uint32_t capabilities, const struct motor_ops *ops,
+                    const struct motor_motion_ops *motion_ops,
+                    const struct motor_feedback_ops *feedback_ops,
+                    const struct motor_config_ops *config_ops);
 bool motor_has_capability(const struct motor_base *me, uint32_t capability);
 
 int motor_init(struct motor_base *me);
 int motor_deinit(struct motor_base *me);
-int motor_reset(struct motor_base *me);
 int motor_enable(struct motor_base *me);
 int motor_disable(struct motor_base *me);
-int motor_start(struct motor_base *me);
 int motor_stop(struct motor_base *me);
-int motor_set_speed(struct motor_base *me, int32_t value);
-int motor_get_speed(struct motor_base *me, int32_t *value);
+int motor_quick_stop(struct motor_base *me);
+int motor_reset(struct motor_base *me);
+int motor_clear_fault(struct motor_base *me);
+int motor_get_status(struct motor_base *me, struct motor_status *status);
+
+int motor_move_relative(struct motor_base *me, int64_t position);
+int motor_move_absolute(struct motor_base *me, int64_t position);
+int motor_set_velocity(struct motor_base *me, int32_t velocity);
+int motor_get_velocity(struct motor_base *me, int32_t *velocity);
+int motor_set_acceleration(struct motor_base *me, uint32_t acceleration);
+int motor_set_deceleration(struct motor_base *me, uint32_t deceleration);
+int motor_halt(struct motor_base *me);
+int motor_home(struct motor_base *me);
+
+int motor_get_position(struct motor_base *me, int64_t *position);
+int motor_get_encoder_position(struct motor_base *me, int64_t *position);
+int motor_get_current(struct motor_base *me, int32_t *current);
+int motor_get_temperature(struct motor_base *me, int32_t *temperature);
+int motor_get_alarm(struct motor_base *me, uint32_t *alarm);
+
 int motor_set_mode(struct motor_base *me, uint32_t mode);
 int motor_get_mode(struct motor_base *me, uint32_t *mode);
+int motor_save_parameters(struct motor_base *me);
+int motor_read_parameter(struct motor_base *me, uint16_t address, uint32_t *value);
+int motor_write_parameter(struct motor_base *me, uint16_t address, uint32_t value);
 
 #ifdef __cplusplus
 }
