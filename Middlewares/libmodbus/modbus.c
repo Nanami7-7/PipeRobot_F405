@@ -532,6 +532,171 @@ int modbus_receive_confirmation(modbus_t *ctx, uint8_t *rsp)
     return _modbus_receive_msg(ctx, rsp, MSG_CONFIRMATION);
 }
 
+/* 将 libmodbus 的 timeval 转换为 UART_Device 使用的毫秒超时。 */
+static int modbus_timeout_to_ms(const struct timeval *timeout)
+{
+    long long milliseconds;
+
+    if (timeout == NULL) {
+        return 0;
+    }
+
+    milliseconds = (long long)timeout->tv_sec * 1000LL +
+                   (long long)timeout->tv_usec / 1000LL;
+    if (milliseconds <= 0LL) {
+        return 0;
+    }
+    if (milliseconds > INT_MAX) {
+        return INT_MAX;
+    }
+    return (int)milliseconds;
+}
+
+/* 固定长度事务失败时清理 UART 接收残留，避免残帧污染下一笔事务。 */
+static void modbus_fixed_confirmation_flush(modbus_t *ctx)
+{
+    if (ctx != NULL && ctx->backend != NULL && ctx->backend->flush != NULL) {
+        (void)ctx->backend->flush(ctx);
+    }
+}
+
+/* 按当前 backend 的一次接收语义读满指定字节数。 */
+static int modbus_fixed_confirmation_read(modbus_t *ctx,
+                                          uint8_t *buffer,
+                                          int length,
+                                          int first_timeout_ms,
+                                          int next_timeout_ms)
+{
+    int received = 0;
+    int timeout_ms = first_timeout_ms;
+
+    while (received < length) {
+        ssize_t rc = ctx->backend->recv(ctx, buffer + received,
+                                        length - received, timeout_ms);
+        if (rc <= 0) {
+            if (rc == 0) {
+                errno = ECONNRESET;
+            }
+            return -1;
+        }
+        received += (int)rc;
+        /* 首次接收使用响应超时，后续字节使用字节间超时。 */
+        timeout_ms = next_timeout_ms;
+    }
+
+    return received;
+}
+
+int modbus_receive_confirmation_fixed(modbus_t *ctx,
+                                      uint8_t *response,
+                                      int expected_adu_length,
+                                      uint8_t expected_function)
+{
+    int header_length;
+    int checksum_length;
+    int first_read_length;
+    int exception_length;
+    int response_length;
+    int checked_length;
+    int response_timeout_ms;
+    int byte_timeout_ms;
+    uint8_t function;
+
+    if (ctx == NULL || response == NULL || ctx->backend == NULL ||
+        ctx->backend->recv == NULL ||
+        ctx->backend->check_integrity == NULL ||
+        ctx->backend->is_connected == NULL ||
+        ctx->backend->backend_type != _MODBUS_BACKEND_TYPE_RTU ||
+        expected_function == 0U || expected_function >= 0x80U) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    /* 当前接口只用于 RTU backend，长度必须由 backend 的帧定义决定。 */
+    header_length = (int)ctx->backend->header_length;
+    checksum_length = (int)ctx->backend->checksum_length;
+    first_read_length = header_length + 1;
+    exception_length = header_length + 1 + 1 + checksum_length;
+    if (header_length < 1 || checksum_length < 2 ||
+        expected_adu_length < first_read_length + checksum_length ||
+        expected_adu_length > (int)ctx->backend->max_adu_length) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (!ctx->backend->is_connected(ctx)) {
+        errno = ENOTCONN;
+        return -1;
+    }
+
+    response_timeout_ms = modbus_timeout_to_ms(&ctx->response_timeout);
+    byte_timeout_ms = modbus_timeout_to_ms(&ctx->byte_timeout);
+    /* 未设置 byte timeout 时沿用 response timeout，避免立即误判超时。 */
+    if (byte_timeout_ms == 0) {
+        byte_timeout_ms = response_timeout_ms;
+    }
+
+    /* 先读取地址和功能码，首字节等待使用完整响应超时。 */
+    if (modbus_fixed_confirmation_read(ctx, response,
+                                       first_read_length,
+                                       response_timeout_ms,
+                                       byte_timeout_ms) < 0) {
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    if (response[0] != (uint8_t)ctx->slave) {
+        errno = EMBBADSLAVE;
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    function = response[header_length];
+    if (function == (uint8_t)(expected_function | 0x80U)) {
+        /* Modbus 异常响应固定为：地址、异常功能码、异常码、CRC。 */
+        response_length = exception_length;
+    } else if (function == expected_function) {
+        response_length = expected_adu_length;
+    } else {
+        errno = EMBBADDATA;
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    if (modbus_fixed_confirmation_read(ctx,
+                                       response + first_read_length,
+                                       response_length - first_read_length,
+                                       byte_timeout_ms,
+                                       byte_timeout_ms) < 0) {
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    checked_length = ctx->backend->check_integrity(ctx, response, response_length);
+    if (checked_length != response_length) {
+        if (checked_length == 0) {
+            errno = EMBBADDATA;
+        }
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    if (response[0] != (uint8_t)ctx->slave ||
+        response[header_length] != function) {
+        errno = EMBBADDATA;
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    if (function >= 0x80U &&
+        response[header_length + 1] >= MODBUS_EXCEPTION_MAX) {
+        errno = EMBBADEXC;
+        modbus_fixed_confirmation_flush(ctx);
+        return -1;
+    }
+
+    return response_length;
+}
 static int check_confirmation(modbus_t *ctx, uint8_t *req, uint8_t *rsp, int rsp_length)
 {
     int rc;

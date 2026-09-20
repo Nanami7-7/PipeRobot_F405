@@ -264,6 +264,15 @@ MODBUS_API int modbus_receive(modbus_t *ctx, uint8_t *req);
 
 MODBUS_API int modbus_receive_confirmation(modbus_t *ctx, uint8_t *rsp);
 
+/*
+ * 接收 RTU 自定义功能码的固定长度响应。
+ * expected_adu_length 包含地址、功能码、数据和 CRC；异常响应固定为 5 字节。
+ */
+MODBUS_API int modbus_receive_confirmation_fixed(modbus_t *ctx,
+                                                 uint8_t *response,
+                                                 int expected_adu_length,
+                                                 uint8_t expected_function);
+
 MODBUS_API int modbus_reply(modbus_t *ctx,
                             const uint8_t *req,
                             int req_length,

@@ -41,6 +41,7 @@ struct modbus_raw_request {
     uint16_t request_length;       /* request_data 的字节数。 */
     uint8_t *response_data;        /* 完整响应帧接收缓冲区。 */
     uint16_t response_capacity;    /* response_data 的容量。 */
+    uint16_t expected_response_length; /* 正常响应的完整 ADU 长度。 */
     uint16_t response_length;      /* 实际响应帧长度，包含地址、功能码、数据和 CRC。 */
 };
 

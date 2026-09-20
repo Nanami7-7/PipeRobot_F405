@@ -250,6 +250,9 @@ int modbus_bus_raw_transaction(struct modbus_bus *bus,
 
     if (request == NULL || request->response_data == NULL ||
         request->response_capacity == 0U ||
+        request->expected_response_length < 4U ||
+        request->expected_response_length > MODBUS_MAX_ADU_LENGTH ||
+        request->response_capacity < request->expected_response_length ||
         !modbus_bus_valid_slave(request->slave_id) ||
         !modbus_bus_valid_function(request->function_code) ||
         request->request_length > (MODBUS_MAX_PDU_LENGTH - 1U)) {
@@ -279,25 +282,22 @@ int modbus_bus_raw_transaction(struct modbus_bus *bus,
                 bus->ctx, frame, (int)(request->request_length + 2U)) < 0) {
             ret = modbus_bus_map_error();
         } else {
-            int response_length = modbus_receive_confirmation(bus->ctx, response);
+            int response_length = modbus_receive_confirmation_fixed(
+                bus->ctx, response, (int)request->expected_response_length,
+                request->function_code);
             if (response_length < 0) {
                 ret = modbus_bus_map_error();
-            } else if (response_length < 4 ||
-                       response[0] != request->slave_id) {
-                /* RTU 普通响应至少包含地址、功能码和两个 CRC 字节。 */
-                ret = MODBUS_BUS_ERR_PROTOCOL;
-            } else if ((response[1] & 0x80U) != 0U) {
-                /* 异常响应必须对应本次请求的功能码，并包含异常码和 CRC。 */
-                if (response_length < 5 ||
-                    response[1] != (uint8_t)(request->function_code | 0x80U)) {
-                    ret = MODBUS_BUS_ERR_PROTOCOL;
-                } else {
-                    ret = MODBUS_BUS_ERR_DEVICE;
-                }
-            } else if (response[1] != request->function_code) {
-                ret = MODBUS_BUS_ERR_PROTOCOL;
-            } else if ((uint16_t)response_length > request->response_capacity) {
+            } else if (response_length > (int)request->response_capacity) {
                 ret = MODBUS_BUS_ERR_INVALID;
+            } else if (response[1] ==
+                       (uint8_t)(request->function_code | 0x80U)) {
+                /* 固定确认接口已经校验异常帧，这里只转换为设备错误。 */
+                ret = MODBUS_BUS_ERR_DEVICE;
+            } else if (response_length !=
+                       (int)request->expected_response_length ||
+                       response[0] != request->slave_id ||
+                       response[1] != request->function_code) {
+                ret = MODBUS_BUS_ERR_PROTOCOL;
             } else {
                 /* CRC 已由 libmodbus 的 RTU 后端校验，这里复制完整响应帧。 */
                 (void)memcpy(request->response_data, response,
