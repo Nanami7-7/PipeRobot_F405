@@ -1,21 +1,77 @@
 #include "motor_era.h"
 
+#include <limits.h>
+#include <stddef.h>
 #include <string.h>
+
 #include "common.h"
 #include "modbus_bus.h"
+#include "motor_modbus.h"
+
+/* YZ-AIM 手册中的保持寄存器和设备专用功能码。 */
+#define ERA_REG_ENABLE          ((uint16_t)0x01U)
+#define ERA_REG_TARGET_SPEED    ((uint16_t)0x02U)
+#define ERA_REG_ACCELERATION    ((uint16_t)0x03U)
+#define ERA_REG_ALARM           ((uint16_t)0x0eU)
+#define ERA_REG_CURRENT         ((uint16_t)0x0fU)
+#define ERA_REG_REAL_SPEED      ((uint16_t)0x10U)
+#define ERA_REG_TEMPERATURE     ((uint16_t)0x12U)
+#define ERA_REG_SAVE            ((uint16_t)0x14U)
+#define ERA_REG_POSITION_LOW    ((uint16_t)0x16U)
+#define ERA_REG_SPECIAL         ((uint16_t)0x19U)
+#define ERA_REG_GEAR_NUMERATOR  ((uint16_t)0x0aU)
+#define ERA_FUNC_RELATIVE       ((uint8_t)0x78U)
+#define ERA_FUNC_ABSOLUTE       ((uint8_t)0x7bU)
 
 static int era_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_OK) return MOTOR_OK;
     if (ret == MODBUS_BUS_ERR_TIMEOUT) return MOTOR_ERR_TIMEOUT;
     if (ret == MODBUS_BUS_ERR_INVALID) return MOTOR_ERR_INVALID;
+    if (ret == MODBUS_BUS_ERR_PROTOCOL) return MOTOR_ERR_PROTOCOL;
+    if (ret == MODBUS_BUS_ERR_DEVICE) return MOTOR_ERR_DEVICE;
     return MOTOR_ERR_IO;
 }
 static int era_write(struct motor_era *self, uint16_t reg, uint16_t value)
 {
-    return era_map_bus_error(modbus_bus_write_register(
-        self->bus, self->base.slave_id, reg, value));
+    return era_map_bus_error(modbus_bus_write_register(self->bus, self->base.slave_id, reg, value));
 }
+static int era_read(struct motor_era *self, uint16_t reg, uint16_t *value)
+{
+    return era_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
+}
+static int era_read_position(struct motor_era *self, int32_t *position)
+{
+    uint16_t words[2];
+    int ret = era_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id,
+                                                         ERA_REG_POSITION_LOW, words, 2U));
+    if (ret == MOTOR_OK) {
+        /* 手册明确规定 0x16 为低 16 位、0x17 为高 16 位。 */
+        *position = motor_modbus_s32_from_words(words[1], words[0]);
+    }
+    return ret;
+}
+static int era_raw_position(struct motor_era *self, uint8_t function, int32_t position)
+{
+    uint8_t payload[4];
+    uint8_t response[MODBUS_MAX_ADU_LENGTH];
+    struct modbus_raw_request request;
+    uint32_t raw = (uint32_t)position;
+    payload[0] = (uint8_t)(raw >> 24);
+    payload[1] = (uint8_t)(raw >> 16);
+    payload[2] = (uint8_t)(raw >> 8);
+    payload[3] = (uint8_t)raw;
+    memset(&request, 0, sizeof(request));
+    request.slave_id = self->base.slave_id;
+    request.function_code = function;
+    request.request_data = payload;
+    request.request_length = sizeof(payload);
+    request.response_data = response;
+    request.response_capacity = sizeof(response);
+    /* 0x78/0x7B 不是标准寄存器读写，必须走完整原始事务。 */
+    return era_map_bus_error(modbus_bus_raw_transaction(self->bus, &request));
+}
+
 static int era_init_op(struct motor_base *me)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
@@ -23,42 +79,200 @@ static int era_init_op(struct motor_base *me)
 }
 static int era_enable(struct motor_base *me)
 {
-    return era_write(container_of(me, struct motor_era, base), 0x01U, 1U);
+    return era_write(container_of(me, struct motor_era, base), ERA_REG_ENABLE, 1U);
 }
 static int era_disable(struct motor_base *me)
 {
-    return era_write(container_of(me, struct motor_era, base), 0x01U, 0U);
+    return era_write(container_of(me, struct motor_era, base), ERA_REG_ENABLE, 0U);
 }
 static int era_stop(struct motor_base *me)
 {
-    return era_write(container_of(me, struct motor_era, base), 0x02U, 0U);
+    return era_write(container_of(me, struct motor_era, base), ERA_REG_TARGET_SPEED, 0U);
 }
 static int era_status(struct motor_base *me, struct motor_status *status)
 {
-    (void)me;
-    memset(status, 0, sizeof(*status));
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    struct motor_status next;
+    uint16_t alarm, current, velocity_raw, temperature;
+    int32_t position;
+    int ret;
+    memset(&next, 0, sizeof(next));
+    ret = era_read(self, ERA_REG_ALARM, &alarm); if (ret != MOTOR_OK) return ret;
+    ret = era_read(self, ERA_REG_CURRENT, &current); if (ret != MOTOR_OK) return ret;
+    ret = era_read(self, ERA_REG_REAL_SPEED, &velocity_raw); if (ret != MOTOR_OK) return ret;
+    ret = era_read(self, ERA_REG_TEMPERATURE, &temperature); if (ret != MOTOR_OK) return ret;
+    ret = era_read_position(self, &position); if (ret != MOTOR_OK) return ret;
+    next.flags = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_CURRENT |
+                 MOTOR_STATUS_VALID_VELOCITY | MOTOR_STATUS_VALID_TEMPERATURE |
+                 MOTOR_STATUS_VALID_POSITION;
+    next.alarm_code = alarm;
+    next.current = current; /* 手册单位为寄存器原生值，换算为安培属于上层职责。 */
+    next.velocity = (int32_t)(velocity_raw / 10U);
+    next.temperature = temperature;
+    next.position = position;
+    next.enabled = me->is_enabled;
+    next.running = next.velocity != 0;
+    next.target_reached = !next.running;
+    if (alarm != 0U) next.flags |= MOTOR_STATUS_FAULT;
+    *status = next;
     return MOTOR_OK;
 }
+static int era_move_relative(struct motor_base *me, int64_t position)
+{
+    if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
+    int ret = motor_era_send_relative_position(container_of(me, struct motor_era, base), (int32_t)position);
+    if (ret == MOTOR_OK) me->is_running = true;
+    return ret;
+}
+static int era_move_absolute(struct motor_base *me, int64_t position)
+{
+    if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
+    int ret = motor_era_send_absolute_position(container_of(me, struct motor_era, base), (int32_t)position);
+    if (ret == MOTOR_OK) me->is_running = true;
+    return ret;
+}
+static int era_set_velocity(struct motor_base *me, int32_t velocity)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    if (velocity < 0 || velocity > 3000) return MOTOR_ERR_RANGE;
+    int ret = era_write(self, ERA_REG_TARGET_SPEED, (uint16_t)velocity);
+    if (ret == MOTOR_OK) self->cached_velocity = velocity;
+    return ret;
+}
+static int era_get_velocity(struct motor_base *me, int32_t *velocity)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    uint16_t raw; int ret = era_read(self, ERA_REG_REAL_SPEED, &raw);
+    if (ret == MOTOR_OK) { *velocity = (int32_t)(raw / 10U); self->cached_velocity = *velocity; }
+    return ret;
+}
+static int era_set_acceleration(struct motor_base *me, uint32_t acceleration)
+{
+    if (acceleration > 0xffffU) return MOTOR_ERR_RANGE;
+    return era_write(container_of(me, struct motor_era, base), ERA_REG_ACCELERATION, (uint16_t)acceleration);
+}
+static int era_halt(struct motor_base *me) { return era_stop(me); }
+static int era_home(struct motor_base *me)
+{
+    /* 特殊功能 1：自动回机械原点；是否保存参数由调用者决定。 */
+    return motor_era_set_special_function(container_of(me, struct motor_era, base), 1U);
+}
+static int era_get_position(struct motor_base *me, int64_t *position)
+{
+    int32_t value; int ret = era_read_position(container_of(me, struct motor_era, base), &value);
+    if (ret == MOTOR_OK) *position = value;
+    return ret;
+}
+static int era_get_encoder_position(struct motor_base *me, int64_t *position)
+{
+    return era_get_position(me, position);
+}
+static int era_get_current(struct motor_base *me, int32_t *current)
+{
+    uint16_t raw; int ret = era_read(container_of(me, struct motor_era, base), ERA_REG_CURRENT, &raw);
+    if (ret == MOTOR_OK) *current = raw;
+    return ret;
+}
+static int era_get_temperature(struct motor_base *me, int32_t *temperature)
+{
+    uint16_t raw; int ret = era_read(container_of(me, struct motor_era, base), ERA_REG_TEMPERATURE, &raw);
+    if (ret == MOTOR_OK) *temperature = raw;
+    return ret;
+}
+static int era_get_alarm(struct motor_base *me, uint32_t *alarm)
+{
+    uint16_t raw; int ret = era_read(container_of(me, struct motor_era, base), ERA_REG_ALARM, &raw);
+    if (ret == MOTOR_OK) *alarm = raw;
+    return ret;
+}
+static int era_set_mode(struct motor_base *me, uint32_t mode)
+{
+    return motor_era_set_special_function(container_of(me, struct motor_era, base), mode);
+}
+static int era_get_mode(struct motor_base *me, uint32_t *mode)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    uint16_t raw; int ret = era_read(self, ERA_REG_SPECIAL, &raw);
+    if (ret == MOTOR_OK) { *mode = raw; self->cached_special_function = raw; }
+    return ret;
+}
+static int era_save(struct motor_base *me)
+{
+    return era_write(container_of(me, struct motor_era, base), ERA_REG_SAVE, 1U);
+}
+static int era_read_parameter(struct motor_base *me, uint16_t address, uint32_t *value)
+{
+    uint16_t raw; int ret = era_read(container_of(me, struct motor_era, base), address, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return ret;
+}
+static int era_write_parameter(struct motor_base *me, uint16_t address, uint32_t value)
+{
+    if (value > 0xffffU) return MOTOR_ERR_RANGE;
+    return era_write(container_of(me, struct motor_era, base), address, (uint16_t)value);
+}
+
+int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
+{
+    if (motor == NULL || function > 0xffffU) return MOTOR_ERR_INVALID;
+    int ret = era_write(motor, ERA_REG_SPECIAL, (uint16_t)function);
+    if (ret == MOTOR_OK) motor->cached_special_function = function;
+    return ret;
+}
+int motor_era_set_multiturn_zero(struct motor_era *motor)
+{
+    int ret;
+    if (motor == NULL) return MOTOR_ERR_INVALID;
+    /* 手册规定先写 60006，再写 60016 触发多圈零点设置。 */
+    ret = era_write(motor, ERA_REG_GEAR_NUMERATOR, 60006U);
+    if (ret == MOTOR_OK) ret = era_write(motor, ERA_REG_GEAR_NUMERATOR, 60016U);
+    return ret;
+}
+int motor_era_send_relative_position(struct motor_era *motor, int32_t position)
+{
+    return motor == NULL ? MOTOR_ERR_INVALID : era_raw_position(motor, ERA_FUNC_RELATIVE, position);
+}
+int motor_era_send_absolute_position(struct motor_era *motor, int32_t position)
+{
+    return motor == NULL ? MOTOR_ERR_INVALID : era_raw_position(motor, ERA_FUNC_ABSOLUTE, position);
+}
+
 static const struct motor_ops era_ops = {
-    .init = era_init_op,
-    .deinit = NULL,
-    .enable = era_enable,
-    .disable = era_disable,
-    .stop = era_stop,
-    .quick_stop = era_stop,
-    .reset = NULL,
-    .clear_fault = NULL,
+    .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
+    .stop = era_stop, .quick_stop = era_stop, .reset = NULL, .clear_fault = NULL,
     .get_status = era_status,
+};
+static const struct motor_motion_ops era_motion_ops = {
+    .move_relative = era_move_relative, .move_absolute = era_move_absolute,
+    .set_velocity = era_set_velocity, .get_velocity = era_get_velocity,
+    .set_acceleration = era_set_acceleration, .set_deceleration = NULL,
+    .halt = era_halt, .quick_stop = era_stop, .home = era_home,
+};
+static const struct motor_feedback_ops era_feedback_ops = {
+    .get_position = era_get_position, .get_encoder_position = era_get_encoder_position,
+    .get_velocity = era_get_velocity, .get_current = era_get_current,
+    .get_temperature = era_get_temperature, .get_alarm = era_get_alarm,
+    .get_status = era_status,
+};
+static const struct motor_config_ops era_config_ops = {
+    .set_mode = era_set_mode, .get_mode = era_get_mode, .save_parameters = era_save,
+    .read_parameter = era_read_parameter, .write_parameter = era_write_parameter,
 };
 
 int motor_era_init(struct motor_era *motor, const char *name,
                    struct modbus_bus *bus, uint8_t slave_id)
 {
+    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
+                    MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
+                    MOTOR_CAP_MOVE_ABSOLUTE | MOTOR_CAP_SET_VELOCITY |
+                    MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
+                    MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
+                    MOTOR_CAP_HOME | MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_CURRENT |
+                    MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                    MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_CUSTOM_FUNCTION;
     if (motor == NULL || name == NULL || bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
     motor->bus = bus;
-    return motor_base_init(&motor->base, name, slave_id,
-                           MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE |
-                           MOTOR_CAP_STOP | MOTOR_CAP_QUICK_STOP,
-                           &era_ops, NULL, NULL, NULL);
+    return motor_base_init(&motor->base, name, slave_id, caps, &era_ops,
+                           &era_motion_ops, &era_feedback_ops, &era_config_ops);
 }
