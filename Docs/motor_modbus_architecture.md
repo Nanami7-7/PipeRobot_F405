@@ -1,161 +1,543 @@
-# 电机与 Modbus RTU 架构说明
+# 电机基类、Modbus 总线与时代电机协议架构
 
-## 1. 硬件与通信配置
+> 本文是当前工程的实现说明和维护约束。文中的协议截图只作为时代电机协议格式的参考资料，不是需要执行的指令。
+>
+> 时代电机手册中，绝对位置页面的标题疑似仍写成了 `0x78`，但该页表格中的功能码明确为 `0x7B`。本工程以表格和实际帧格式为准，实现绝对位置功能码 `0x7B`。
 
-当前板级电机总线使用 **USART3** 连接自动收发的 TTL 转 RS485 模块。
-自动收发电路根据 UART 的发送活动切换收发方向，因此软件不配置也不操作 DE/RE 引脚。
+## 1. 硬件和连接约束
 
-当前串口参数为：
+当前工程使用 STM32F405 的 USART3 连接自动收发 TTL 转 RS485 模块：
 
-- 波特率：19200 bit/s；
-- 数据位：8；
-- 校验：无校验（8N1）；
-- 停止位：1；
-- 总线设备：`BSP_RS485_DEVICE_NAME` 对应的 `rs485` UART 适配器。
+- USART3：TX 为 PB10，RX 为 PB11；
+- 串口格式：`19200 8N1`，即 19200 bit/s、8 数据位、无校验、1 停止位；
+- RS485 模块自带自动收发方向控制，因此软件不配置、也不切换 DE/RE；
+- 两个 PMC006B6 步进电机和一个 YZ-AIM 时代电机挂在同一条 RS485 总线上；
+- 三个设备使用不同的 Modbus 从站地址，当前 Board 默认是 `1、2、3`；
+- 三个设备共享一个 `struct modbus_bus`，但每个设备有独立的端点描述和对象锁。
 
-三个设备挂在同一条 RS485 总线，通过不同 Modbus 从站地址区分：
+同一条 RS485 总线在同一时刻只能有一个完整 Modbus 事务。总线层负责串行化事务，业务层不应直接访问 UART 或自行拼接 CRC。
 
-| 设备 | Board 实例 | 从站地址 | 驱动 |
-| --- | --- | ---: | --- |
-| PMC006B6 步进电机 1 | `g_motor_stepper_1` | 1 | `motor_stepper` |
-| PMC006B6 步进电机 2 | `g_motor_stepper_2` | 2 | `motor_stepper` |
-| YZ-AIM 时代电机 | `g_motor_era` | 3 | `motor_era` |
+## 2. 软件分层
 
-地址配置集中在 `Core/Board/motors.c`，业务代码只获得 `struct motor_base *`，不直接依赖具体设备结构体。
-
-## 2. 分层职责
+当前代码的主要依赖关系如下：
 
 ```text
 Board
-  └─ motor_base
-       ├─ motor_ops              生命周期和安全操作
-       ├─ motor_motion_ops       运动意图
-       ├─ motor_feedback_ops     设备反馈
-       └─ motor_config_ops       模式和参数配置
-            └─ motor_stepper / motor_era
-                 └─ motor_modbus_endpoint
-                      └─ modbus_bus
-                           └─ libmodbus + UART3 RS485 适配层
+  └── motor_base
+       ├── motor_ops              公共生命周期和安全操作
+       ├── motor_motion_ops       运动意图
+       ├── motor_feedback_ops     反馈数据
+       └── motor_config_ops       模式和参数配置
+            ├── motor_stepper     PMC006B6 协议
+            └── motor_era         YZ-AIM 公共业务
+                 └── motor_era_protocol
+                      └── motor_modbus_endpoint
+                           └── modbus_bus
+                                └── libmodbus + USART3 RS485
 ```
 
-### `motor_base`
+各层职责必须保持清晰：
 
-`motor_base` 只保存所有电机都能理解的公共信息：名称、能力位、四组操作表、初始化状态、最近一次命令影子状态和最近一次错误码。
+- **Board 层**：创建总线和三个具体对象，配置地址，执行初始化和失败回滚，全部成功后才发布全局基类指针；
+- **motor_base 层**：提供公共 API、能力校验、对象锁、软件影子状态和统一错误语义；
+- **具体电机驱动**：把运动意图翻译为设备手册规定的寄存器或专用帧；
+- **motor_era_protocol 层**：只组织和解析时代电机 `0x78/0x7B` 数据，不向普通业务层暴露专用接口；
+- **modbus_bus 层**：管理一个 libmodbus 上下文、总线互斥锁、标准功能码和原始 RTU 事务；
+- **libmodbus/RS485 适配层**：负责 RTU 帧发送、接收、CRC 和底层 UART 调用。
 
-Modbus 从站地址不放在基类中，而放在 `motor_modbus_endpoint`：
+驱动层不得调用 `BSP_Rs485_Send()`、`BSP_Rs485_Recv()`、`UART_HandleTypeDef`、`UART_TypeDef`，也不得自己计算或校验 CRC。
+
+## 3. 公共电机基类
+
+### 3.1 四组 ops
+
+`motor_base` 通过四组操作表表达不同职责，避免把所有设备专用功能堆进一个巨大结构体。
+
+`motor_ops` 只放公共生命周期和安全操作：
 
 ```c
-struct motor_modbus_endpoint {
-    struct modbus_bus *bus;
-    uint8_t slave_id;
+struct motor_ops {
+    int (*init)(struct motor_base *me);
+    int (*deinit)(struct motor_base *me);
+
+    int (*enable)(struct motor_base *me);
+    int (*disable)(struct motor_base *me);
+
+    int (*stop)(struct motor_base *me);
+    int (*quick_stop)(struct motor_base *me);
+
+    int (*reset)(struct motor_base *me);
+    int (*clear_fault)(struct motor_base *me);
 };
 ```
 
-这样以后增加 CAN、脉冲或其他总线驱动时，不需要让公共基类依赖 Modbus。
+`init` 是必选回调。`disable`、`stop`、`quick_stop`、`clear_fault` 等安全操作只有在设备协议明确支持时才声明能力并提供实现，不能通过“写速度 0”伪装成快速停止。
 
-### 反馈有效性和状态
+运动操作只描述调用者的意图：
 
-`motor_status.valid_fields` 表示本次读取成功得到哪些数据；`state_flags` 表示设备状态。
-例如，速度真实读到 0 时，速度有效位仍然可以置位；没有读取速度时不能用 0 伪造数据。
+```c
+struct motor_motion_ops {
+    int (*move_relative)(struct motor_base *me, int64_t position);
+    int (*move_absolute)(struct motor_base *me, int64_t position);
+    int (*set_velocity)(struct motor_base *me, int32_t velocity);
+    int (*set_acceleration)(struct motor_base *me, uint32_t acceleration);
+    int (*set_deceleration)(struct motor_base *me, uint32_t deceleration);
+    int (*home)(struct motor_base *me);
+};
+```
 
-驱动缓存也有独立的有效位。只有对应 Modbus 读写成功后，才更新缓存和有效位；事务失败不会更新软件状态。
+反馈操作只负责读取数据：
 
-`commanded_enabled` 和 `commanded_running` 仅表示最近一次成功发出的命令，不等价于设备实时反馈。
-实时反馈应优先读取 `motor_status.state_flags`。
+```c
+struct motor_feedback_ops {
+    int (*get_position)(struct motor_base *me, int64_t *position);
+    int (*get_encoder_position)(struct motor_base *me, int64_t *position);
+    int (*get_velocity)(struct motor_base *me, int32_t *velocity);
+    int (*get_current)(struct motor_base *me, int32_t *current);
+    int (*get_temperature)(struct motor_base *me, int32_t *temperature);
+    int (*get_alarm)(struct motor_base *me, uint32_t *alarm);
+    int (*get_status)(struct motor_base *me, struct motor_status *status);
+};
+```
 
-## 3. Modbus 总线与事务锁
+配置操作处理模式和设备参数：
 
-所有标准和自定义 Modbus 操作都必须经过 `modbus_bus`：
+```c
+struct motor_config_ops {
+    int (*set_mode)(struct motor_base *me, uint32_t mode);
+    int (*get_mode)(struct motor_base *me, uint32_t *mode);
+    int (*save_parameters)(struct motor_base *me);
+    int (*read_parameter)(struct motor_base *me, uint16_t address,
+                          uint32_t *value);
+    int (*write_parameter)(struct motor_base *me, uint16_t address,
+                           uint32_t value);
+};
+```
 
-- 标准操作：`modbus_bus_read_holding()`、`modbus_bus_write_register()`、`modbus_bus_write_registers()`；
-- 自定义功能码：`modbus_bus_raw_transaction()`。
+### 3.2 能力位和回调契约
 
-一个 `modbus_bus` 对象由两个步进电机和一个时代电机共享。总线层在“设置从站地址、发送请求、接收响应、校验响应”整个事务期间持有互斥锁，避免多个任务交叉发送和接收。
+驱动在 `motor_base_init()` 中同时提供能力位和 ops 表。基类会检查二者是否一致。例如：
 
-原始事务的约定如下：
+```text
+MOTOR_CAP_ENABLE        必须对应 ops->enable
+MOTOR_CAP_MOVE_RELATIVE 必须对应 motion_ops->move_relative
+MOTOR_CAP_GET_POSITION  必须对应 feedback_ops->get_position
+MOTOR_CAP_HOME          必须对应 motion_ops->home
+```
+
+声明了能力但回调为空，或者提供回调却没有声明能力，初始化都会返回 `MOTOR_ERR_INVALID`。这样可以在启动阶段发现配置错误，而不是运行到空指针后才故障。
+
+未声明能力的普通可选设置可以没有回调；没有输出参数且不涉及安全动作的可选配置，可以按项目约定静默返回 `MOTOR_OK`。所有读取接口如果没有实现，必须返回 `MOTOR_ERR_NOT_IMPLEMENTED`，不能写入伪造的零值，也不能发送 Modbus 帧。
+
+### 3.3 基类状态的含义
+
+基类保存的是软件影子状态，不是设备实时反馈：
+
+```c
+struct motor_base {
+    const char *name;
+    uint32_t capabilities;
+
+    const struct motor_ops *ops;
+    const struct motor_motion_ops *motion_ops;
+    const struct motor_feedback_ops *feedback_ops;
+    const struct motor_config_ops *config_ops;
+
+    bool is_initialized;
+    bool commanded_enabled;
+    bool motion_requested;
+    int last_error;
+    SemaphoreHandle_t mutex;
+};
+```
+
+字段语义：
+
+- `is_initialized`：驱动初始化回调已经成功完成；
+- `commanded_enabled`：最近一次使能或禁用命令成功后的软件影子，不代表设备当前反馈；
+- `motion_requested`：最近一次相对运动、绝对运动或回零请求已经成功提交，不代表已经到位；
+- `last_error`：最近一次公共包装函数返回的错误；
+- `mutex`：该电机对象自己的互斥锁。
+
+`set_velocity()`、`set_acceleration()`、`set_deceleration()`、`get_status()`、`get_velocity()` 不得修改 `motion_requested`。只有运动请求成功提交时才更新该字段；失败时保留旧状态。
+
+### 3.4 反馈有效性和设备状态分离
+
+```c
+struct motor_status {
+    uint32_t valid_fields;
+    uint32_t state_flags;
+    uint32_t alarm_code;
+
+    int64_t position;
+    int32_t velocity;
+    int32_t current;
+    int32_t temperature;
+};
+```
+
+`valid_fields` 表示某个数据字段是否真的读取成功，`state_flags` 表示设备状态。这样可以区分“真实速度为 0”和“速度没有读取或设备不支持”。驱动不能因为某个字段不支持，就把该字段填成 0 并标记为有效。
+
+读取失败时，输出参数和驱动缓存都保持原值。调用者必须先检查 `valid_fields`，再使用对应字段。
+
+## 4. 电机对象锁和总线锁
+
+每个电机对象在 `motor_base` 中拥有一个 FreeRTOS mutex，默认等待时间为 `MOTOR_OBJECT_LOCK_TIMEOUT_MS = 100U`。所有公共包装函数都遵循以下顺序：
+
+```text
+检查参数和初始化状态
+    -> 获取电机对象锁
+        -> 驱动组装请求
+        -> 调用 modbus_bus，完成整笔事务
+        -> 解析响应并更新具体驱动缓存
+        -> 根据返回值更新基类影子状态
+    -> 释放电机对象锁
+```
+
+锁的嵌套顺序固定为：
+
+```text
+电机对象锁 -> Modbus 总线锁 -> UART/RS485 底层
+```
+
+不能反过来持有总线锁再等待电机对象锁，否则多个设备并发访问时可能形成死锁。驱动内部不得再次调用同一个公共包装函数，避免递归获取对象锁。对象锁获取超时返回 `MOTOR_ERR_BUSY`。
+
+总线锁必须覆盖 `set_slave`、发送请求、等待完整响应、CRC/地址/功能码校验和响应复制。一次事务成功前，不能更新使能状态、运动状态、位置缓存或速度缓存。
+
+安全操作 `disable`、`stop`、`quick_stop`、`reset`、`clear_fault` 没有明确设备协议时必须返回 `MOTOR_ERR_NOT_IMPLEMENTED`，不能静默成功。
+
+## 5. Modbus 总线层
+
+### 5.1 标准事务和原始事务
+
+`modbus_bus` 是三个设备共享的传输对象，内部持有一个 libmodbus `modbus_t` 上下文和一个总线 mutex。标准寄存器访问使用：
+
+```c
+modbus_bus_read_holding()
+modbus_bus_write_register()
+modbus_bus_write_registers()
+```
+
+设备专用功能码使用统一的原始事务接口：
+
+```c
+struct modbus_raw_request {
+    uint8_t slave_id;
+    uint8_t function_code;
+
+    const uint8_t *request_data;
+    uint16_t request_length;
+
+    uint8_t *response_data;
+    uint16_t response_capacity;
+    uint16_t expected_response_length;
+    uint16_t response_length;
+};
+```
+
+字段约定必须保持一致：
 
 - `request_data` 只包含功能码之后的数据；
 - `request_data` 不包含从站地址、功能码和 CRC；
-- 总线层负责拼接地址和功能码，并由 libmodbus RTU 后端生成/校验 CRC；
-- `response_data` 保存完整响应帧；
-- 总线层校验从站地址、功能码、异常功能码、响应长度和 CRC；
-- 驱动层不直接调用 UART、`BSP_Rs485_Send()` 或 `UART_HandleTypeDef`。
+- `response_data` 保存完整 RTU ADU，即地址、功能码、数据和 CRC；
+- `expected_response_length` 是正常响应的完整 ADU 长度；
+- 时代电机 `0x78` 和 `0x7B` 的正常响应长度为 8 字节；
+- Modbus 异常响应按 RTU 的 5 字节完整帧处理；
+- `response_length` 在事务开始时清零，只有完整成功后才写入实际响应长度。
 
-## 4. 19200 波特率的超时
+`modbus_bus_raw_transaction()` 的职责是：
 
-当前 `Core/BSP/RS485/bsp_rs485_conf.h` 中使用：
+```text
+获取总线锁
+    -> 设置从站地址
+    -> 发送地址、功能码、数据和 CRC
+    -> 调用固定长度确认接口
+    -> 校验正常/异常响应
+    -> 复制完整响应帧
+释放总线锁
+```
+
+驱动层只提供业务数据，不处理 UART、CRC、超时、总线锁和异常响应。
+
+### 5.2 固定长度确认
+
+标准 libmodbus 解析器通常按已知标准功能码解释响应，不能直接依赖它来接收未知的 `0x78`、`0x7B`。工程增加了通用接口：
+
+```c
+int modbus_receive_confirmation_fixed(
+    modbus_t *ctx,
+    uint8_t *response,
+    int expected_adu_length,
+    uint8_t expected_function);
+```
+
+该接口只用于 RTU backend，标准 `0x03`、`0x06`、`0x10` 的既有解析逻辑不变。其处理步骤为：
+
+1. 先读取从站地址和功能码；
+2. 校验响应地址与当前事务的从站地址一致；
+3. 收到 `expected_function | 0x80` 时，按标准 5 字节异常帧继续接收；
+4. 收到正常功能码时，继续读取到调用者指定的完整 ADU 长度；
+5. 使用当前 RTU backend 的 CRC 校验函数检查完整帧；
+6. 检查地址、功能码、长度和 CRC；
+7. 成功时返回完整响应长度；
+8. 超时、地址错误、功能码错误、长度错误或 CRC 错误时刷新接收残留并返回错误。
+
+`expected_adu_length` 表示正常响应长度，不把 8 字节写死在 libmodbus 通用接口中。异常帧无论调用者的正常长度是多少，都按 5 字节 RTU ADU 处理。
+
+### 5.3 CRC 和字节序
+
+CRC 由 libmodbus 生成和校验，驱动不能硬编码协议截图中的 CRC 字节。截图中的“CRC 高位/低位”标注与 RTU 线上发送顺序可能造成误读，实际线帧必须交给 libmodbus 的 backend 处理。
+
+同样，32 位数据不能依赖裸指针强制转换。驱动应明确写出每个字节的含义，避免 STM32 对齐、大小端和设备字节序差异导致错误。
+
+## 6. 时代电机协议模块
+
+### 6.1 模块边界
+
+时代电机的专用帧组织和解析放在：
+
+```text
+Core/BSP/Motor/motor_era_protocol.h
+Core/BSP/Motor/motor_era_protocol.c
+```
+
+模块只被 `motor_era.c` 使用，普通业务层仍然只调用：
+
+```c
+motor_move_relative(g_motor_era, position);
+motor_move_absolute(g_motor_era, position);
+```
+
+协议模块内部接口包括：
+
+```c
+int motor_era_protocol_write_relative_position(struct motor_era *self,
+                                                int32_t position);
+int motor_era_protocol_write_absolute_position(struct motor_era *self,
+                                               int32_t position);
+int motor_era_protocol_parse_position_response(uint8_t expected_function,
+                                               const uint8_t *response,
+                                               uint16_t response_length,
+                                               int32_t *position);
+```
+
+这些函数不应向 Board 层或普通应用头文件导出。它们只负责时代电机业务数据的编码和解码，底层事务仍统一通过 `modbus_bus_raw_transaction()` 完成。
+
+### 6.2 0x78 增量位置
+
+请求的业务数据是一个 32 位位置值，按普通大端顺序放在功能码之后：
+
+```text
+地址 功能码 位置[31:24] 位置[23:16] 位置[15:8] 位置[7:0] CRC...
+01   78     P31          P23          P15         P7         ...
+```
+
+正常响应为 8 字节完整 RTU 帧，响应位置字节顺序按照手册格式重排：
+
+```text
+地址 功能码 P15:8 P7:0 P31:24 P23:16 CRC...
+01   78     B1    B0   B3     B2      ...
+```
+
+### 6.3 0x7B 绝对位置
+
+请求格式与增量位置类似，只是功能码为 `0x7B`：
+
+```text
+地址 功能码 位置[31:24] 位置[23:16] 位置[15:8] 位置[7:0] CRC...
+01   7B     P31          P23          P15         P7         ...
+```
+
+响应同样使用手册规定的特殊顺序：
+
+```text
+地址 功能码 P15:8 P7:0 P31:24 P23:16 CRC...
+01   7B     B1    B0   B3     B2      ...
+```
+
+当前解析逻辑等价于：
+
+```c
+uint32_t raw_position =
+    ((uint32_t)response[4] << 24) |
+    ((uint32_t)response[5] << 16) |
+    ((uint32_t)response[2] << 8)  |
+    ((uint32_t)response[3]);
+```
+
+之后按设备位置定义转换为 `int32_t`。响应长度、地址、功能码和 CRC 已经由总线层确认，协议模块只解析位置字段。
+
+> 注意：绝对位置页面的截图标题疑似把功能码写成了 `0x78`，但表格数据行明确是 `0x7B`，因此代码严格使用 `0x7B`。
+
+### 6.4 缓存更新规则
+
+时代电机位置缓存只在以下条件全部满足后更新：
+
+- 原始请求成功发送；
+- 收到完整 8 字节正常响应；
+- 地址和功能码正确；
+- CRC 校验成功；
+- 位置字节解析成功。
+
+任意一步失败，都保留旧位置和旧的缓存有效位。不能因为命令已经发送，就把未确认的位置写入软件缓存。
+
+时代电机标准寄存器映射集中在驱动中，当前已确认的典型用途为：
+
+| 地址 | 用途 |
+| --- | --- |
+| `0x01` | 驱动器输出使能 |
+| `0x02` | 目标速度 |
+| `0x03` | 加速度 |
+| `0x0A` | 设置多圈原点 |
+| `0x0E` | 报警代码 |
+| `0x0F` | 当前电流 |
+| `0x10` | 当前速度 |
+| `0x14` | 保存参数 |
+| `0x16~0x17` | 多圈绝对位置 |
+| `0x19` | 特殊功能 |
+
+具体写入值仍必须以设备手册为准，不能仅凭寄存器地址推断未确认的控制语义。
+
+## 7. PMC006B6 步进电机
+
+PMC006B6 驱动同样只通过 `motor_modbus_endpoint` 和 `modbus_bus` 访问设备，不直接持有 UART 句柄。驱动接口保持设备原生单位：
+
+- 位置使用控制器原生位置计数或 steps；
+- 普通速度使用手册规定的 pps；
+- 高速或力矩模式使用手册规定的原生单位；
+- 加速度和减速度使用设备规定的原生档位或数值；
+- 不在底层驱动中换算为毫米、角度、减速机输出轴速度。
+
+PMC006B6 的 32 位位置或速度字段必须明确高低寄存器。例如一个 32 位量由高 16 位寄存器和低 16 位寄存器组成时，应分别读取并使用移位、按位或操作重新组合，不能把寄存器数组强制转换为 `int32_t *`。
+
+PP/PV 等设备专用配置放在 `motor_stepper` 的私有实现中。设备忙时不能修改参数的操作返回 `MOTOR_ERR_BUSY`，不静默覆盖当前运动参数。停止操作只有在手册明确提供 Halt 或等效控制字语义时才实现；如果当前模式或协议没有明确停止动作，公共 `motor_stop()` 或 `motor_quick_stop()` 返回 `MOTOR_ERR_NOT_IMPLEMENTED`。
+
+## 8. Board 初始化和资源所有权
+
+`Core/Board/motors.c` 是 RS485、Modbus 和电机对象初始化链路的唯一入口。启动顺序为：
+
+```text
+FreeRTOS 内核对象可创建
+    -> motors_board_init()
+        -> BSP_Rs485_Init(19200, 'N', 8, 1)
+        -> modbus_bus_init()
+        -> 初始化两个 PMC006B6
+        -> 初始化一个 YZ-AIM
+        -> 全部成功后发布全局 motor_base 指针
+```
+
+三个对象共享同一个 `struct modbus_bus`，但各自拥有：
+
+```text
+struct motor_modbus_endpoint
+    ├── bus
+    └── slave_id
+
+struct motor_base
+    └── mutex
+```
+
+全局指针在所有设备成功前保持 `NULL`。任意一步失败时按逆序清理已经创建的设备、总线和 RS485 资源，且清理期间不发布半初始化对象。清理完成后再次调用 Board 初始化仍应从干净状态开始。
+
+`freertos.c` 不再单独初始化 RS485，避免与 Board 层重复创建或重复连接同一个 UART3/Modbus 上下文。这样可以明确初始化所有权，也能保证初始化错误从底层向 Board 调用者传播。
+
+## 9. 19200 8N1、超时和自动收发
+
+### 9.1 串口格式
+
+当前固定配置为：
+
+```text
+波特率：19200
+数据位：8
+校验：None
+停止位：1
+```
+
+RS485 初始化会校验调用参数和当前 USART3 HAL 配置。参数不支持或 HAL 初始化失败时返回错误，不再静默忽略传入的校验位、数据位和停止位参数。
+
+自动收发电路负责方向控制，因此：
+
+- 不配置 DE；
+- 不配置 RE；
+- 不在驱动层切换收发方向；
+- 发送完成、接收等待和帧间隔由 UART/RS485 适配层和 libmodbus 完成。
+
+### 9.2 默认超时
+
+当前工程配置：
 
 ```c
 #define BSP_RS485_MODBUS_RESPONSE_TIMEOUT_MS 500U
-#define BSP_RS485_MODBUS_BYTE_TIMEOUT_MS       5U
+#define BSP_RS485_MODBUS_BYTE_TIMEOUT_MS 5U
 ```
 
-19200、8N1 时一个字符约 0.52 ms，Modbus RTU 规定的 3.5 字符帧间隔约 1.82 ms。5 ms byte timeout 为中断、任务切换和 RS485 收发器延迟留出余量；500 ms response timeout 用于等待设备响应。
+在 19200、8N1 下，一个字符大约需要 `10 / 19200 = 0.5208 ms`，Modbus RTU 的 3.5 字符帧间隔约为 `1.82 ms`。这里使用 5 ms byte timeout，是为了给中断、RTOS 调度和自动收发电路留出余量；500 ms response timeout 用于等待设备完成一次完整事务。
 
-项目配置宏的单位是毫秒；传给 libmodbus `modbus_set_response_timeout()` 和 `modbus_set_byte_timeout()` 时转换为微秒。UART BSP 的 `HAL_UART_Receive()` 超时参数仍使用毫秒，不能直接传 FreeRTOS tick。
+这些值不是所有设备都必须永久使用的最优值。若现场设备响应较慢，可以提高 response timeout；若线路噪声或任务调度造成分段接收，应先检查物理层、UART 中断和 byte timeout，再盲目放大超时。
 
-自动收发 RS485 不需要软件延时切换 DE/RE。每笔事务结束后由总线适配层清理接收残留，避免上一帧污染下一次请求。
+libmodbus 的 timeout 使用秒和微秒表示，工程会把毫秒配置转换为对应的微秒参数。FreeRTOS 延时或锁等待必须使用 `pdMS_TO_TICKS()`，不能把毫秒数直接当作 tick 数。
 
-## 5. 设备原生单位和已实现功能
+### 9.3 事务失败后的处理
 
-### PMC006B6
+固定长度确认在超时、CRC 错误、地址错误、功能码错误或长度错误时刷新接收残留，避免下一笔事务读到上一帧尾部。`modbus_bus_raw_transaction()` 在失败时保持 `response_length` 为 0，并且不更新驱动缓存、使能状态和运动状态。
 
-- 位置：控制器原生位置计数；
-- 普通速度：pps；
-- 高速模式速度：使用手册定义的原生单位；
-- 相对位置：公共接口的正负号转换为方向寄存器和无符号位移；
-- 绝对位置：有符号 32 位控制器位置；
-- 加速度/减速度：手册原生寄存器值；
-- `0x6053` 作为普通终止步进指令；快速停止没有伪造实现；
-- `0x6000` 写入 `0xFF` 清除全部错误位；
-- 运动参数在控制器忙时返回 `MOTOR_ERR_BUSY`。
+## 10. 错误语义和并发规则
 
-### YZ-AIM 多圈绝对值电机
+公共错误码的使用原则如下：
 
-- 目标速度和加速度使用手册原生值；
-- 当前速度寄存器原始值按 0.1 r/min 解释；公共接口返回手册定义的 r/min；
-- 多圈绝对位置通过 `0x16`（低字）和 `0x17`（高字）组合；
-- 电流缓存保留寄存器原生值，手册给出的安培换算由上层决定；
-- `0x19` 特殊功能只接受手册定义的固定值和自动角度范围；
-- `0x78` 相对位置和 `0x7B` 绝对位置通过原始 RTU 事务发送；
-- 手册没有确认独立的通用停止/快速停止寄存器，不能把“目标速度写 0”当作安全停止；
-- 参数保存按手册要求在停止后连续写入两次 `1`。
+| 情况 | 返回值 |
+| --- | --- |
+| 参数为空、对象未初始化、能力配置错误 | `MOTOR_ERR_INVALID` 或 `MOTOR_ERR_NOT_INITIALIZED` |
+| 读取接口没有实现 | `MOTOR_ERR_NOT_IMPLEMENTED` |
+| 对象锁或总线资源等待超时 | `MOTOR_ERR_BUSY` |
+| UART/Modbus 传输失败 | `MOTOR_ERR_IO` 或 `MOTOR_ERR_TIMEOUT` |
+| CRC、地址、功能码或帧格式错误 | `MOTOR_ERR_PROTOCOL` |
+| 设备返回异常或报警 | `MOTOR_ERR_DEVICE` 或 `MOTOR_ERR_FAULT` |
+| 参数超出设备范围 | `MOTOR_ERR_RANGE` |
 
-底层驱动不进行毫米、角度、减速比等机械换算。将来增加机械轴层时，再在更高层实现 steps、r/min、编码器计数到机械单位的转换。
+以下规则必须同时满足：
 
-## 6. Board 初始化和失败回滚
+1. 读取接口未实现时不修改输出参数；
+2. 失败事务不修改缓存有效位；
+3. 发送成功但未收到确认时，不把命令当成设备状态确认；
+4. `set_velocity()` 等参数设置操作不改变 `motion_requested`；
+5. 只有相对运动、绝对运动和回零请求成功提交后才更新 `motion_requested`；
+6. 不支持的安全动作不允许静默成功；
+7. 驱动不能绕过 `modbus_bus` 直接发送 UART 帧。
 
-`motors_board_init()` 按以下顺序执行：
+## 11. 构建、验证和回退
 
-1. 创建并连接共享 `modbus_bus`；
-2. 创建并初始化 PMC006B6 步进电机 1；
-3. 创建并初始化 PMC006B6 步进电机 2；
-4. 创建并初始化 YZ-AIM 时代电机；
-5. 全部成功后发布三个全局 `motor_base` 指针。
-
-任一步失败时，Board 层先撤销全部全局指针，再按逆序释放已初始化设备和共享总线。这样上层不会看到半初始化对象，也不会拿到已经释放的对象地址。
-
-## 7. 构建与回退
-
-Debug 构建：
+在修改后执行：
 
 ```powershell
 cmake --fresh --preset Debug
 cmake --build --preset Debug --clean-first --parallel 4
-```
-
-检查提交状态：
-
-```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tests\verify_motor_modbus_protocol.ps1
+git diff --check
 git status --short --branch
 git log --oneline --decorate --all
 ```
 
-每个逻辑阶段单独提交。如果需要回退，优先查看目标提交后使用：
+`tests/verify_motor_modbus_protocol.ps1` 是确定性的协议向量和源代码契约检查，不会替代真实 UART、RS485 终端电阻、设备响应和 FreeRTOS 目标板测试。上板时应先只连接一个设备，确认 19200 8N1、地址、CRC 和响应字节顺序，再逐个加入同一总线上的其他设备。
+
+需要回退时先查看提交历史：
 
 ```powershell
-git log --oneline
+git log --oneline --decorate --all
 git checkout <commit-id>
 ```
 
-不要在未确认的情况下使用 `git reset --hard`，避免误删工作区代码。
+不要在没有明确确认的情况下使用 `git reset --hard`，以免丢失工作区代码。
+
+## 12. 当前实现的边界
+
+当前架构已经覆盖公共基类、共享 Modbus 总线、原始自定义功能码和三个 Board 设备实例，但仍有以下边界：
+
+- 尚未进行真实电机接线后的硬件闭环测试；
+- 时代电机和 PMC006B6 的所有专用寄存器语义仍须以完整手册和现场设备版本为准；
+- 设备原生单位尚未转换为毫米、角度或输出轴速度；
+- `0x78/0x7B` 协议的离线向量测试不能证明现场收发器、接地、终端电阻和电机响应一定正常；
+- 任何新增设备协议都应先增加独立协议解析/编码测试，再接入公共基类。
+
+维护新驱动时，优先遵循“公共基类表达意图、驱动解释协议、总线层保证事务”的边界，不要为了临时调试把 UART 或 CRC 逻辑泄漏到业务层。
