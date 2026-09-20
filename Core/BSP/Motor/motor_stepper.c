@@ -1,21 +1,80 @@
 #include "motor_stepper.h"
 
+#include <limits.h>
+#include <stddef.h>
 #include <string.h>
+
 #include "common.h"
 #include "modbus_bus.h"
+
+/* PMC006B6 的地址使用手册中的对象字典地址，底层单位保持 steps/pps。 */
+#define PMC_REG_ERROR             ((uint16_t)0x6000U)
+#define PMC_REG_STATE             ((uint16_t)0x6001U)
+#define PMC_REG_VELOCITY         ((uint16_t)0x6003U)
+#define PMC_REG_RELATIVE_POSITION ((uint16_t)0x6005U)
+#define PMC_REG_MODE             ((uint16_t)0x6007U)
+#define PMC_REG_ACCELERATION     ((uint16_t)0x600aU)
+#define PMC_REG_DECELERATION     ((uint16_t)0x600bU)
+#define PMC_REG_MOTOR_POSITION  ((uint16_t)0x600eU)
+#define PMC_REG_ENABLE           ((uint16_t)0x6011U)
+#define PMC_REG_ABSOLUTE_POSITION ((uint16_t)0x6044U)
+#define PMC_REG_HALT             ((uint16_t)0x6053U)
+#define PMC_REG_ENCODER_POSITION ((uint16_t)0x6089U)
+#define PMC_REG_REALTIME_SPEED   ((uint16_t)0x607fU)
+#define PMC_REG_SAVE             ((uint16_t)0x200fU)
+
+static const struct motor_register32 s_pmc_velocity = { PMC_REG_VELOCITY, PMC_REG_VELOCITY + 1U };
+static const struct motor_register32 s_pmc_relative_position = { PMC_REG_RELATIVE_POSITION, PMC_REG_RELATIVE_POSITION + 1U };
+static const struct motor_register32 s_pmc_absolute_position = { PMC_REG_ABSOLUTE_POSITION, PMC_REG_ABSOLUTE_POSITION + 1U };
+static const struct motor_register32 s_pmc_motor_position = { PMC_REG_MOTOR_POSITION, PMC_REG_MOTOR_POSITION + 1U };
+static const struct motor_register32 s_pmc_encoder_position = { PMC_REG_ENCODER_POSITION, PMC_REG_ENCODER_POSITION + 1U };
+static const struct motor_register32 s_pmc_realtime_speed = { PMC_REG_REALTIME_SPEED, PMC_REG_REALTIME_SPEED + 1U };
 
 static int stepper_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_OK) return MOTOR_OK;
     if (ret == MODBUS_BUS_ERR_TIMEOUT) return MOTOR_ERR_TIMEOUT;
     if (ret == MODBUS_BUS_ERR_INVALID) return MOTOR_ERR_INVALID;
+    if (ret == MODBUS_BUS_ERR_PROTOCOL) return MOTOR_ERR_PROTOCOL;
+    if (ret == MODBUS_BUS_ERR_DEVICE) return MOTOR_ERR_DEVICE;
     return MOTOR_ERR_IO;
 }
-
 static int stepper_write(struct motor_stepper *self, uint16_t reg, uint16_t value)
 {
-    return stepper_map_bus_error(modbus_bus_write_register(
-        self->bus, self->base.slave_id, reg, value));
+    return stepper_map_bus_error(modbus_bus_write_register(self->bus, self->base.slave_id, reg, value));
+}
+static int stepper_read(struct motor_stepper *self, uint16_t reg, uint16_t *value)
+{
+    return stepper_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id, reg, value, 1U));
+}
+static int stepper_write_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t value)
+{
+    uint16_t words[2];
+    motor_modbus_s32_to_words(value, &words[0], &words[1]);
+    return stepper_map_bus_error(modbus_bus_write_registers(self->bus, self->base.slave_id,
+                                                             map->high_reg, words, 2U));
+}
+static int stepper_read_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t *value)
+{
+    uint16_t words[2];
+    int ret = stepper_map_bus_error(modbus_bus_read_holding(self->bus, self->base.slave_id,
+                                                             map->high_reg, words, 2U));
+    if (ret == MOTOR_OK) *value = motor_modbus_s32_from_words(words[0], words[1]);
+    return ret;
+}
+static int stepper_check_ready(struct motor_stepper *self)
+{
+    uint16_t state = 0U;
+    int ret = stepper_read(self, PMC_REG_STATE, &state);
+    if (ret != MOTOR_OK) return ret;
+    /* 手册定义控制器忙状态时不能修改运动参数。 */
+    return (state & (1U << 3)) != 0U ? MOTOR_ERR_BUSY : MOTOR_OK;
+}
+static int stepper_check_i32(int64_t value, int32_t *out)
+{
+    if (value < INT32_MIN || value > INT32_MAX || out == NULL) return MOTOR_ERR_RANGE;
+    *out = (int32_t)value;
+    return MOTOR_OK;
 }
 
 static int stepper_init_op(struct motor_base *me)
@@ -25,43 +84,170 @@ static int stepper_init_op(struct motor_base *me)
 }
 static int stepper_enable(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base), 0x6011U, 1U);
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ENABLE, 1U);
 }
 static int stepper_disable(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base), 0x6011U, 0U);
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ENABLE, 0U);
 }
 static int stepper_stop(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base), 0x6053U, 1U);
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_HALT, 1U);
+}
+static int stepper_clear_fault(struct motor_base *me)
+{
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ERROR, 0U);
 }
 static int stepper_status(struct motor_base *me, struct motor_status *status)
 {
-    (void)me;
-    memset(status, 0, sizeof(*status));
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    struct motor_status next;
+    uint16_t alarm = 0U;
+    uint16_t state = 0U;
+    int32_t position = 0;
+    int32_t velocity = 0;
+    int ret;
+    memset(&next, 0, sizeof(next));
+    ret = stepper_read(self, PMC_REG_ERROR, &alarm); if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_STATE, &state); if (ret != MOTOR_OK) return ret;
+    ret = stepper_read_s32(self, &s_pmc_motor_position, &position); if (ret != MOTOR_OK) return ret;
+    ret = stepper_read_s32(self, &s_pmc_realtime_speed, &velocity); if (ret != MOTOR_OK) return ret;
+    next.flags = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_POSITION | MOTOR_STATUS_VALID_VELOCITY;
+    next.alarm_code = alarm;
+    next.position = position;
+    next.velocity = velocity;
+    next.enabled = me->is_enabled;
+    next.running = (state & (1U << 3)) != 0U;
+    next.target_reached = !next.running;
+    if (alarm != 0U) next.flags |= MOTOR_STATUS_FAULT;
+    if (next.running) next.flags |= MOTOR_STATUS_BUSY;
+    *status = next;
     return MOTOR_OK;
 }
 
+static int stepper_move_relative(struct motor_base *me, int64_t position)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int32_t value; int ret = stepper_check_i32(position, &value);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_relative_position, value);
+    if (ret == MOTOR_OK) me->is_running = true;
+    return ret;
+}
+static int stepper_move_absolute(struct motor_base *me, int64_t position)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int32_t value; int ret = stepper_check_i32(position, &value);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_absolute_position, value);
+    if (ret == MOTOR_OK) me->is_running = true;
+    return ret;
+}
+static int stepper_set_velocity(struct motor_base *me, int32_t velocity)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_velocity, velocity);
+    if (ret == MOTOR_OK) self->cached_velocity = velocity;
+    return ret;
+}
+static int stepper_get_velocity(struct motor_base *me, int32_t *velocity)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int ret = stepper_read_s32(self, &s_pmc_realtime_speed, velocity);
+    if (ret == MOTOR_OK) self->cached_velocity = *velocity;
+    return ret;
+}
+static int stepper_set_acceleration(struct motor_base *me, uint32_t acceleration)
+{
+    if (acceleration > 0xffffU) return MOTOR_ERR_RANGE;
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ACCELERATION, (uint16_t)acceleration);
+}
+static int stepper_set_deceleration(struct motor_base *me, uint32_t deceleration)
+{
+    if (deceleration > 0xffffU) return MOTOR_ERR_RANGE;
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_DECELERATION, (uint16_t)deceleration);
+}
+static int stepper_halt(struct motor_base *me) { return stepper_stop(me); }
+static int stepper_get_position(struct motor_base *me, int64_t *position)
+{
+    int32_t value; int ret = stepper_read_s32(container_of(me, struct motor_stepper, base), &s_pmc_motor_position, &value);
+    if (ret == MOTOR_OK) *position = value;
+    return ret;
+}
+static int stepper_get_encoder_position(struct motor_base *me, int64_t *position)
+{
+    int32_t value; int ret = stepper_read_s32(container_of(me, struct motor_stepper, base), &s_pmc_encoder_position, &value);
+    if (ret == MOTOR_OK) *position = value;
+    return ret;
+}
+static int stepper_set_mode(struct motor_base *me, uint32_t mode)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    if (mode > 5U) return MOTOR_ERR_RANGE;
+    int ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
+    if (ret == MOTOR_OK) self->cached_mode = mode;
+    return ret;
+}
+static int stepper_get_mode(struct motor_base *me, uint32_t *mode)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    uint16_t raw; int ret = stepper_read(self, PMC_REG_MODE, &raw);
+    if (ret == MOTOR_OK) { self->cached_mode = raw; *mode = raw; }
+    return ret;
+}
+static int stepper_save(struct motor_base *me)
+{
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_SAVE, 2U);
+}
+static int stepper_read_parameter(struct motor_base *me, uint16_t address, uint32_t *value)
+{
+    uint16_t raw; int ret = stepper_read(container_of(me, struct motor_stepper, base), address, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return ret;
+}
+static int stepper_write_parameter(struct motor_base *me, uint16_t address, uint32_t value)
+{
+    if (value > 0xffffU) return MOTOR_ERR_RANGE;
+    return stepper_write(container_of(me, struct motor_stepper, base), address, (uint16_t)value);
+}
+
 static const struct motor_ops stepper_ops = {
-    .init = stepper_init_op,
-    .deinit = NULL,
-    .enable = stepper_enable,
-    .disable = stepper_disable,
-    .stop = stepper_stop,
-    .quick_stop = stepper_stop,
-    .reset = NULL,
-    .clear_fault = NULL,
-    .get_status = stepper_status,
+    .init = stepper_init_op, .deinit = NULL, .enable = stepper_enable,
+    .disable = stepper_disable, .stop = stepper_stop, .quick_stop = stepper_stop,
+    .reset = NULL, .clear_fault = stepper_clear_fault, .get_status = stepper_status,
+};
+static const struct motor_motion_ops stepper_motion_ops = {
+    .move_relative = stepper_move_relative, .move_absolute = stepper_move_absolute,
+    .set_velocity = stepper_set_velocity, .get_velocity = stepper_get_velocity,
+    .set_acceleration = stepper_set_acceleration, .set_deceleration = stepper_set_deceleration,
+    .halt = stepper_halt, .quick_stop = stepper_stop, .home = NULL,
+};
+static const struct motor_feedback_ops stepper_feedback_ops = {
+    .get_position = stepper_get_position, .get_encoder_position = stepper_get_encoder_position,
+    .get_velocity = stepper_get_velocity, .get_current = NULL, .get_temperature = NULL,
+    .get_alarm = NULL, .get_status = stepper_status,
+};
+static const struct motor_config_ops stepper_config_ops = {
+    .set_mode = stepper_set_mode, .get_mode = stepper_get_mode, .save_parameters = stepper_save,
+    .read_parameter = stepper_read_parameter, .write_parameter = stepper_write_parameter,
 };
 
 int motor_stepper_init(struct motor_stepper *motor, const char *name,
                        struct modbus_bus *bus, uint8_t slave_id)
 {
+    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
+                    MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
+                    MOTOR_CAP_MOVE_ABSOLUTE | MOTOR_CAP_SET_VELOCITY |
+                    MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
+                    MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
+                    MOTOR_CAP_SET_DECELERATION | MOTOR_CAP_CLEAR_FAULT |
+                    MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS;
     if (motor == NULL || name == NULL || bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
     motor->bus = bus;
-    return motor_base_init(&motor->base, name, slave_id,
-                           MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE |
-                           MOTOR_CAP_STOP | MOTOR_CAP_QUICK_STOP,
-                           &stepper_ops, NULL, NULL, NULL);
+    return motor_base_init(&motor->base, name, slave_id, caps, &stepper_ops,
+                           &stepper_motion_ops, &stepper_feedback_ops, &stepper_config_ops);
 }

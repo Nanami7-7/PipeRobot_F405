@@ -3,37 +3,25 @@
 
 #include <stdint.h>
 
-#define MOTOR_MODBUS_REG_UNMAPPED ((uint16_t)0xFFFFU)
-
-/* Device-specific register mapping. Unmapped entries are never accessed. */
-struct motor_modbus_map {
-    uint16_t reset_reg;
-    uint16_t reset_value;
-    uint16_t enable_reg;
-    uint16_t enable_value;
-    uint16_t disable_reg;
-    uint16_t disable_value;
-    uint16_t start_reg;
-    uint16_t start_value;
-    uint16_t stop_reg;
-    uint16_t stop_value;
-    uint16_t speed_set_reg;
-    uint16_t speed_get_reg;
-    uint16_t mode_set_reg;
-    uint16_t mode_get_reg;
+/* 32 位寄存器映射显式记录高低字地址，避免依赖裸指针和 MCU 字节序。 */
+struct motor_register32 {
+    uint16_t high_reg;
+    uint16_t low_reg;
 };
 
-#define MOTOR_MODBUS_MAP_UNMAPPED \
-    { \
-        MOTOR_MODBUS_REG_UNMAPPED, 0U, \
-        MOTOR_MODBUS_REG_UNMAPPED, 0U, \
-        MOTOR_MODBUS_REG_UNMAPPED, 0U, \
-        MOTOR_MODBUS_REG_UNMAPPED, 0U, \
-        MOTOR_MODBUS_REG_UNMAPPED, 0U, \
-        MOTOR_MODBUS_REG_UNMAPPED, \
-        MOTOR_MODBUS_REG_UNMAPPED, \
-        MOTOR_MODBUS_REG_UNMAPPED, \
-        MOTOR_MODBUS_REG_UNMAPPED \
-    }
+static inline int32_t motor_modbus_s32_from_words(uint16_t high, uint16_t low)
+{
+    uint32_t value = ((uint32_t)high << 16) | (uint32_t)low;
+    return (int32_t)value;
+}
+
+static inline void motor_modbus_s32_to_words(int32_t value,
+                                              uint16_t *high,
+                                              uint16_t *low)
+{
+    uint32_t raw = (uint32_t)value;
+    *high = (uint16_t)(raw >> 16);
+    *low = (uint16_t)(raw & 0xffffU);
+}
 
 #endif /* MOTOR_MODBUS_H */

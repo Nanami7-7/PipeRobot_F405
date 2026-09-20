@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "motor_base.h"
+#include "motor_modbus.h"
 
 struct modbus_bus;
 
@@ -10,6 +11,7 @@ struct motor_stepper {
     struct motor_base base;
     struct modbus_bus *bus;
     int32_t cached_velocity;
+    int64_t cached_position;
     uint32_t cached_mode;
 };
 
