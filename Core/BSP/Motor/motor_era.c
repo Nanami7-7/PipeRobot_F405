@@ -48,6 +48,16 @@ static int era_read(struct motor_era *self, uint16_t reg, uint16_t *value)
 {
     return era_map_bus_error(modbus_bus_read_holding(self->endpoint.bus, self->endpoint.slave_id, reg, value, 1U));
 }
+/* 0x10 的当前速度是有符号原始值，不能先按无符号数参与除法。 */
+static int era_read_s16(struct motor_era *self, uint16_t reg, int16_t *value)
+{
+    uint16_t raw;
+    int ret;
+
+    ret = era_read(self, reg, &raw);
+    if (ret == MOTOR_OK) *value = (int16_t)raw;
+    return ret;
+}
 /* YZ-AIM 的位置字序为低字在前，读取后再按手册顺序组合成有符号 32 位值。 */
 static int era_read_position(struct motor_era *self, int32_t *position)
 {
@@ -96,33 +106,40 @@ static int era_disable(struct motor_base *me)
 {
     return era_write(container_of(me, struct motor_era, base), ERA_REG_ENABLE, 0U);
 }
-static int era_stop(struct motor_base *me)
-{
-    return era_write(container_of(me, struct motor_era, base), ERA_REG_TARGET_SPEED, 0U);
-}
+/*
+ * YZ-AIM 手册没有确认一个独立的通用停止/快速停止寄存器。
+ * 不能把写入目标速度 0 伪装成安全停止，因此不提供公共 stop 回调。
+ */
 static int era_status(struct motor_base *me, struct motor_status *status)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
     struct motor_status next;
-    uint16_t alarm, current, velocity_raw, temperature;
+    uint16_t enable, alarm, current, temperature;
+    int16_t velocity_raw;
     int32_t position;
     int ret;
+
     memset(&next, 0, sizeof(next));
+    ret = era_read(self, ERA_REG_ENABLE, &enable); if (ret != MOTOR_OK) return ret;
     ret = era_read(self, ERA_REG_ALARM, &alarm); if (ret != MOTOR_OK) return ret;
     ret = era_read(self, ERA_REG_CURRENT, &current); if (ret != MOTOR_OK) return ret;
-    ret = era_read(self, ERA_REG_REAL_SPEED, &velocity_raw); if (ret != MOTOR_OK) return ret;
+    ret = era_read_s16(self, ERA_REG_REAL_SPEED, &velocity_raw); if (ret != MOTOR_OK) return ret;
     ret = era_read(self, ERA_REG_TEMPERATURE, &temperature); if (ret != MOTOR_OK) return ret;
     ret = era_read_position(self, &position); if (ret != MOTOR_OK) return ret;
+
     next.valid_fields = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_CURRENT |
                         MOTOR_STATUS_VALID_VELOCITY | MOTOR_STATUS_VALID_TEMPERATURE |
                         MOTOR_STATUS_VALID_POSITION;
     next.alarm_code = alarm;
-    next.current = current; /* 手册单位为寄存器原生值，换算为安培属于上层职责。 */
-    next.velocity = (int32_t)(velocity_raw / 10U);
+    next.current = current; /* 电流保留手册原生值，原始值除以 2000 才是安培。 */
+    next.velocity = (int32_t)velocity_raw / 10;
     next.temperature = temperature;
     next.position = position;
-    if (me->commanded_enabled) next.state_flags |= MOTOR_STATE_ENABLED;
-    if (next.velocity != 0) {
+
+    /* 使能状态直接读取设备寄存器，不使用最近一次命令的影子状态冒充反馈。 */
+    if ((enable & 1U) != 0U) next.state_flags |= MOTOR_STATE_ENABLED;
+    /* 手册没有单独的运行状态位，这里仅根据当前速度给出“运行中”推断。 */
+    if (velocity_raw != 0) {
         next.state_flags |= MOTOR_STATE_RUNNING | MOTOR_STATE_BUSY;
     } else {
         next.state_flags |= MOTOR_STATE_TARGET_REACHED;
@@ -164,9 +181,11 @@ static int era_set_velocity(struct motor_base *me, int32_t velocity)
 static int era_get_velocity(struct motor_base *me, int32_t *velocity)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
-    uint16_t raw; int ret = era_read(self, ERA_REG_REAL_SPEED, &raw);
+    int16_t raw;
+    int ret = era_read_s16(self, ERA_REG_REAL_SPEED, &raw);
     if (ret == MOTOR_OK) {
-        *velocity = (int32_t)(raw / 10U);
+        /* 设备原始值为 0.1 r/min，公共接口返回手册定义的 r/min。 */
+        *velocity = (int32_t)raw / 10;
         self->cached_velocity = *velocity;
         self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
     }
@@ -174,7 +193,8 @@ static int era_get_velocity(struct motor_base *me, int32_t *velocity)
 }
 static int era_set_acceleration(struct motor_base *me, uint32_t acceleration)
 {
-    if (acceleration > 0xffffU) return MOTOR_ERR_RANGE;
+    /* YZ-AIM 手册规定加速度范围为 0..60098 (r/min)/s。 */
+    if (acceleration > 60098U) return MOTOR_ERR_RANGE;
     return era_write(container_of(me, struct motor_era, base), ERA_REG_ACCELERATION, (uint16_t)acceleration);
 }
 static int era_home(struct motor_base *me)
@@ -196,6 +216,7 @@ static int era_get_position(struct motor_base *me, int64_t *position)
 }
 static int era_get_encoder_position(struct motor_base *me, int64_t *position)
 {
+    /* YZ-AIM 对外提供的是多圈绝对位置；这里将它作为编码器位置反馈。 */
     return era_get_position(me, position);
 }
 static int era_get_current(struct motor_base *me, int32_t *current)
@@ -233,7 +254,18 @@ static int era_get_mode(struct motor_base *me, uint32_t *mode)
 }
 static int era_save(struct motor_base *me)
 {
-    return era_write(container_of(me, struct motor_era, base), ERA_REG_SAVE, 1U);
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    int16_t velocity_raw;
+    int ret;
+
+    /* 手册要求电机停止后连续写两次 1，才真正保存参数。 */
+    ret = era_read_s16(self, ERA_REG_REAL_SPEED, &velocity_raw);
+    if (ret != MOTOR_OK) return ret;
+    if (velocity_raw != 0) return MOTOR_ERR_BUSY;
+
+    ret = era_write(self, ERA_REG_SAVE, 1U);
+    if (ret == MOTOR_OK) ret = era_write(self, ERA_REG_SAVE, 1U);
+    return ret;
 }
 static int era_read_parameter(struct motor_base *me, uint16_t address, uint32_t *value)
 {
@@ -247,11 +279,21 @@ static int era_write_parameter(struct motor_base *me, uint16_t address, uint32_t
     return era_write(container_of(me, struct motor_era, base), address, (uint16_t)value);
 }
 
+static int era_special_function_is_valid(uint32_t function)
+{
+    /* 0、1、2、3、4、5、8 为固定功能，10..32768 为自动角度范围。 */
+    return function <= 5U || function == 8U || (function >= 10U && function <= 32768U);
+}
+
 /* 专用功能值只有写入成功后才更新软件缓存。 */
 int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
 {
-    if (motor == NULL || function > 0xffffU) return MOTOR_ERR_INVALID;
-    int ret = era_write(motor, ERA_REG_SPECIAL, (uint16_t)function);
+    int ret;
+
+    if (motor == NULL) return MOTOR_ERR_INVALID;
+    if (!era_special_function_is_valid(function)) return MOTOR_ERR_RANGE;
+
+    ret = era_write(motor, ERA_REG_SPECIAL, (uint16_t)function);
     if (ret == MOTOR_OK) {
         motor->cached_special_function = function;
         motor->cache_valid_fields |= MOTOR_CACHE_VALID_SPECIAL_FUNCTION;
@@ -278,7 +320,8 @@ int motor_era_send_absolute_position(struct motor_era *motor, int32_t position)
 
 static const struct motor_ops era_ops = {
     .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
-    .stop = era_stop, .quick_stop = era_stop, .reset = NULL, .clear_fault = NULL,
+    /* 手册未确认独立停止协议，不能用“目标速度写 0”代替安全停止。 */
+    .stop = NULL, .quick_stop = NULL, .reset = NULL, .clear_fault = NULL,
 };
 static const struct motor_motion_ops era_motion_ops = {
     .move_relative = era_move_relative, .move_absolute = era_move_absolute,
@@ -301,8 +344,7 @@ static const struct motor_config_ops era_config_ops = {
 int motor_era_init(struct motor_era *motor, const char *name,
                    const struct motor_modbus_endpoint *endpoint)
 {
-    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
-                    MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
+    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_MOVE_RELATIVE |
                     MOTOR_CAP_MOVE_ABSOLUTE | MOTOR_CAP_SET_VELOCITY |
                     MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
                     MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
