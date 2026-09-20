@@ -14,6 +14,16 @@
 #include "common.h"
 #include "modbus_bus.h"
 #include "motor_modbus.h"
+#include "motor_era_protocol.h"
+/* 驱动内部专用功能的前置声明，不向公共头文件暴露。 */
+#if defined(__GNUC__)
+#define MOTOR_ERA_UNUSED __attribute__((unused))
+#else
+#define MOTOR_ERA_UNUSED
+#endif
+static int motor_era_set_special_function(struct motor_era *motor,
+                                          uint32_t function);
+static MOTOR_ERA_UNUSED int motor_era_set_multiturn_zero(struct motor_era *motor);
 
 /* YZ-AIM 手册中的保持寄存器和设备专用功能码。 */
 #define ERA_REG_ENABLE          ((uint16_t)0x01U)
@@ -27,8 +37,6 @@
 #define ERA_REG_POSITION_LOW    ((uint16_t)0x16U)
 #define ERA_REG_SPECIAL         ((uint16_t)0x19U)
 #define ERA_REG_GEAR_NUMERATOR  ((uint16_t)0x0aU)
-#define ERA_FUNC_RELATIVE       ((uint8_t)0x78U)
-#define ERA_FUNC_ABSOLUTE       ((uint8_t)0x7bU)
 
 /* 时代电机驱动只接收统一的总线结果，不直接处理 UART 或 libmodbus errno。 */
 static int era_map_bus_error(int ret)
@@ -69,27 +77,6 @@ static int era_read_position(struct motor_era *self, int32_t *position)
         *position = motor_modbus_s32_from_words(words[1], words[0]);
     }
     return ret;
-}
-/* 0x78/0x7B 是设备专用功能码，必须通过原始事务保持整帧和总线锁的一致性。 */
-static int era_raw_position(struct motor_era *self, uint8_t function, int32_t position)
-{
-    uint8_t payload[4];
-    uint8_t response[MODBUS_MAX_ADU_LENGTH];
-    struct modbus_raw_request request;
-    uint32_t raw = (uint32_t)position;
-    payload[0] = (uint8_t)(raw >> 24);
-    payload[1] = (uint8_t)(raw >> 16);
-    payload[2] = (uint8_t)(raw >> 8);
-    payload[3] = (uint8_t)raw;
-    memset(&request, 0, sizeof(request));
-    request.slave_id = self->endpoint.slave_id;
-    request.function_code = function;
-    request.request_data = payload;
-    request.request_length = sizeof(payload);
-    request.response_data = response;
-    request.response_capacity = sizeof(response);
-    /* 0x78/0x7B 不是标准寄存器读写，必须走完整原始事务。 */
-    return era_map_bus_error(modbus_bus_raw_transaction(self->endpoint.bus, &request));
 }
 
 /* 公共初始化回调只确认总线可用，不提前修改使能或运行状态。 */
@@ -157,14 +144,14 @@ static int era_status(struct motor_base *me, struct motor_status *status)
 static int era_move_relative(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
-    int ret = motor_era_send_relative_position(container_of(me, struct motor_era, base), (int32_t)position);
+    int ret = motor_era_protocol_write_relative_position(container_of(me, struct motor_era, base), (int32_t)position);
     return ret;
 }
 /* 绝对位置命令使用多圈绝对位置的设备原生单位。 */
 static int era_move_absolute(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
-    int ret = motor_era_send_absolute_position(container_of(me, struct motor_era, base), (int32_t)position);
+    int ret = motor_era_protocol_write_absolute_position(container_of(me, struct motor_era, base), (int32_t)position);
     return ret;
 }
 static int era_set_velocity(struct motor_base *me, int32_t velocity)
@@ -286,7 +273,7 @@ static int era_special_function_is_valid(uint32_t function)
 }
 
 /* 专用功能值只有写入成功后才更新软件缓存。 */
-int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
+static int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
 {
     int ret;
 
@@ -300,7 +287,7 @@ int motor_era_set_special_function(struct motor_era *motor, uint32_t function)
     }
     return ret;
 }
-int motor_era_set_multiturn_zero(struct motor_era *motor)
+static int motor_era_set_multiturn_zero(struct motor_era *motor)
 {
     int ret;
     if (motor == NULL) return MOTOR_ERR_INVALID;
@@ -308,14 +295,6 @@ int motor_era_set_multiturn_zero(struct motor_era *motor)
     ret = era_write(motor, ERA_REG_GEAR_NUMERATOR, 60006U);
     if (ret == MOTOR_OK) ret = era_write(motor, ERA_REG_GEAR_NUMERATOR, 60016U);
     return ret;
-}
-int motor_era_send_relative_position(struct motor_era *motor, int32_t position)
-{
-    return motor == NULL ? MOTOR_ERR_INVALID : era_raw_position(motor, ERA_FUNC_RELATIVE, position);
-}
-int motor_era_send_absolute_position(struct motor_era *motor, int32_t position)
-{
-    return motor == NULL ? MOTOR_ERR_INVALID : era_raw_position(motor, ERA_FUNC_ABSOLUTE, position);
 }
 
 static const struct motor_ops era_ops = {

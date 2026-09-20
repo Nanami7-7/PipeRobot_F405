@@ -1,9 +1,9 @@
 /**
  * @file    motor_era.h
- * @brief   时代电机 YZ-AIM 驱动对象和专用操作声明。
+ * @brief   时代电机 YZ-AIM 驱动对象声明。
  *
- * 公共能力通过 motor_base 暴露；多圈零点、特殊功能以及专用功能码操作
- * 保留在本驱动的扩展接口中。
+ * 公共能力通过 motor_base 暴露；多圈零点、特殊功能以及专用功能码实现
+ * 保留在驱动内部，不向 Board 层或普通业务层暴露。
  */
 #ifndef MOTOR_ERA_H
 #define MOTOR_ERA_H
@@ -32,10 +32,5 @@ struct motor_era {
 int motor_era_init(struct motor_era *motor, const char *name,
                    const struct motor_modbus_endpoint *endpoint);
 
-/* 时代电机专用功能：参数仍使用手册规定的设备原生值。 */
-int motor_era_set_special_function(struct motor_era *motor, uint32_t function);
-int motor_era_set_multiturn_zero(struct motor_era *motor);
-int motor_era_send_relative_position(struct motor_era *motor, int32_t position);
-int motor_era_send_absolute_position(struct motor_era *motor, int32_t position);
 
 #endif /* MOTOR_ERA_H */
