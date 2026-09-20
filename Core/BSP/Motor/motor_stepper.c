@@ -17,6 +17,7 @@
 /* PMC006B6 的地址使用手册中的对象字典地址，底层单位保持 steps/pps。 */
 #define PMC_REG_ERROR             ((uint16_t)0x6000U)
 #define PMC_REG_STATE             ((uint16_t)0x6001U)
+#define PMC_REG_DIRECTION        ((uint16_t)0x6002U)
 #define PMC_REG_VELOCITY         ((uint16_t)0x6003U)
 #define PMC_REG_RELATIVE_POSITION ((uint16_t)0x6005U)
 #define PMC_REG_MODE             ((uint16_t)0x6007U)
@@ -63,6 +64,13 @@ static int stepper_write_s32(struct motor_stepper *self, const struct motor_regi
     return stepper_map_bus_error(modbus_bus_write_registers(self->endpoint.bus, self->endpoint.slave_id,
                                                              map->high_reg, words, 2U));
 }
+static int stepper_write_u32(struct motor_stepper *self, const struct motor_register32 *map, uint32_t value)
+{
+    uint16_t words[2];
+    motor_modbus_u32_to_words(value, &words[0], &words[1]);
+    return stepper_map_bus_error(modbus_bus_write_registers(self->endpoint.bus, self->endpoint.slave_id,
+                                                             map->high_reg, words, 2U));
+}
 /* 只有读取成功后才更新调用者输出和驱动缓存。 */
 static int stepper_read_s32(struct motor_stepper *self, const struct motor_register32 *map, int32_t *value)
 {
@@ -87,6 +95,34 @@ static int stepper_check_i32(int64_t value, int32_t *out)
     return MOTOR_OK;
 }
 
+/*
+ * PMC006B6 的相对位移寄存器是无符号 32 位数，方向由 0x6002 单独指定。
+ * 公共接口仍允许用带符号位置表达正反方向，因此这里把符号拆成方向和绝对值。
+ */
+static int stepper_check_relative(int64_t position, uint32_t *magnitude, uint16_t *direction)
+{
+    uint64_t absolute_value;
+
+    if (magnitude == NULL || direction == NULL || position == 0) return MOTOR_ERR_RANGE;
+    if (position > 0) {
+        absolute_value = (uint64_t)position;
+        *direction = 1U; /* 手册：1 为正向，0 为反向。 */
+    } else {
+        /* 这样计算可以安全处理 INT64_MIN，避免直接取负溢出。 */
+        absolute_value = (uint64_t)(-(position + 1)) + 1ULL;
+        *direction = 0U;
+    }
+    if (absolute_value > UINT32_MAX) return MOTOR_ERR_RANGE;
+    *magnitude = (uint32_t)absolute_value;
+    return MOTOR_OK;
+}
+
+static int stepper_mode_is_valid(uint32_t mode)
+{
+    /* PMC006B6 仅定义 0、1、4、5 四种工作模式。 */
+    return mode == 0U || mode == 1U || mode == 4U || mode == 5U;
+}
+
 /* ops 回调只检查共享总线；公共状态由 motor_base 包装函数维护。 */
 static int stepper_init_op(struct motor_base *me)
 {
@@ -107,7 +143,15 @@ static int stepper_stop(struct motor_base *me)
 }
 static int stepper_clear_fault(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ERROR, 0U);
+    /* 手册规定向 0x6000 写 0xFF 清除全部错误位，写 0 无清除语义。 */
+    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ERROR, 0xffU);
+}
+static int stepper_get_alarm(struct motor_base *me, uint32_t *alarm)
+{
+    uint16_t raw;
+    int ret = stepper_read(container_of(me, struct motor_stepper, base), PMC_REG_ERROR, &raw);
+    if (ret == MOTOR_OK) *alarm = raw;
+    return ret;
 }
 static int stepper_status(struct motor_base *me, struct motor_status *status)
 {
@@ -115,12 +159,14 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     struct motor_status next;
     uint16_t alarm = 0U;
     uint16_t state = 0U;
+    uint16_t enable = 0U;
     int32_t position = 0;
     int32_t velocity = 0;
     int ret;
     memset(&next, 0, sizeof(next));
     ret = stepper_read(self, PMC_REG_ERROR, &alarm); if (ret != MOTOR_OK) return ret;
     ret = stepper_read(self, PMC_REG_STATE, &state); if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_ENABLE, &enable); if (ret != MOTOR_OK) return ret;
     ret = stepper_read_s32(self, &s_pmc_motor_position, &position); if (ret != MOTOR_OK) return ret;
     ret = stepper_read_s32(self, &s_pmc_realtime_speed, &velocity); if (ret != MOTOR_OK) return ret;
     next.valid_fields = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_POSITION |
@@ -128,13 +174,17 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     next.alarm_code = alarm;
     next.position = position;
     next.velocity = velocity;
-    if (me->commanded_enabled) next.state_flags |= MOTOR_STATE_ENABLED;
+    /* 使能状态来自设备寄存器，不使用基类中的命令影子状态冒充反馈。 */
+    if (enable != 0U) next.state_flags |= MOTOR_STATE_ENABLED;
     if ((state & (1U << 3)) != 0U) {
         next.state_flags |= MOTOR_STATE_RUNNING | MOTOR_STATE_BUSY;
     } else {
+        /* 手册没有单独的“到位”位；非 busy 只能表示当前未执行运动。 */
         next.state_flags |= MOTOR_STATE_TARGET_REACHED;
     }
-    if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
+    if (alarm != 0U || (state & (1U << 2)) != 0U) {
+        next.state_flags |= MOTOR_STATE_FAULT;
+    }
 
     /* 整个状态快照读取成功后，才同步位置和速度缓存及其有效位。 */
     self->cached_position = position;
@@ -148,10 +198,17 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
 static int stepper_move_relative(struct motor_base *me, int64_t position)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    int32_t value; int ret = stepper_check_i32(position, &value);
+    uint32_t magnitude;
+    uint16_t direction;
+    int ret = stepper_check_relative(position, &magnitude, &direction);
+
     if (ret != MOTOR_OK) return ret;
     ret = stepper_check_ready(self);
-    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_relative_position, value);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_DIRECTION, direction);
+    if (ret == MOTOR_OK) {
+        /* 写入无符号绝对值后，设备按方向寄存器执行相对运动。 */
+        ret = stepper_write_u32(self, &s_pmc_relative_position, magnitude);
+    }
     return ret;
 }
 /* 绝对运动目标值使用 PMC006B6 控制器原生位置单位。 */
@@ -187,13 +244,25 @@ static int stepper_get_velocity(struct motor_base *me, int32_t *velocity)
 }
 static int stepper_set_acceleration(struct motor_base *me, uint32_t acceleration)
 {
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int ret;
     if (acceleration > 0xffffU) return MOTOR_ERR_RANGE;
-    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_ACCELERATION, (uint16_t)acceleration);
+    ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_write(self, PMC_REG_ACCELERATION, (uint16_t)acceleration);
+    }
+    return ret;
 }
 static int stepper_set_deceleration(struct motor_base *me, uint32_t deceleration)
 {
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int ret;
     if (deceleration > 0xffffU) return MOTOR_ERR_RANGE;
-    return stepper_write(container_of(me, struct motor_stepper, base), PMC_REG_DECELERATION, (uint16_t)deceleration);
+    ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_write(self, PMC_REG_DECELERATION, (uint16_t)deceleration);
+    }
+    return ret;
 }
 static int stepper_get_position(struct motor_base *me, int64_t *position)
 {
@@ -216,8 +285,10 @@ static int stepper_get_encoder_position(struct motor_base *me, int64_t *position
 static int stepper_set_mode(struct motor_base *me, uint32_t mode)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    if (mode > 5U) return MOTOR_ERR_RANGE;
-    int ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
+    int ret;
+    if (!stepper_mode_is_valid(mode)) return MOTOR_ERR_RANGE;
+    ret = stepper_check_ready(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
     if (ret == MOTOR_OK) {
         self->cached_mode = mode;
         self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
@@ -253,7 +324,7 @@ static int stepper_write_parameter(struct motor_base *me, uint16_t address, uint
 
 static const struct motor_ops stepper_ops = {
     .init = stepper_init_op, .deinit = NULL, .enable = stepper_enable,
-    .disable = stepper_disable, .stop = stepper_stop, .quick_stop = stepper_stop,
+    .disable = stepper_disable, .stop = stepper_stop, .quick_stop = NULL,
     .reset = NULL, .clear_fault = stepper_clear_fault,
 };
 static const struct motor_motion_ops stepper_motion_ops = {
@@ -265,7 +336,7 @@ static const struct motor_motion_ops stepper_motion_ops = {
 static const struct motor_feedback_ops stepper_feedback_ops = {
     .get_position = stepper_get_position, .get_encoder_position = stepper_get_encoder_position,
     .get_velocity = stepper_get_velocity, .get_current = NULL, .get_temperature = NULL,
-    .get_alarm = NULL, .get_status = stepper_status,
+    .get_alarm = stepper_get_alarm, .get_status = stepper_status,
 };
 static const struct motor_config_ops stepper_config_ops = {
     .set_mode = stepper_set_mode, .get_mode = stepper_get_mode, .save_parameters = stepper_save,
@@ -277,12 +348,12 @@ int motor_stepper_init(struct motor_stepper *motor, const char *name,
                        const struct motor_modbus_endpoint *endpoint)
 {
     uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
-                    MOTOR_CAP_QUICK_STOP | MOTOR_CAP_MOVE_RELATIVE |
-                    MOTOR_CAP_MOVE_ABSOLUTE | MOTOR_CAP_SET_VELOCITY |
-                    MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
-                    MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
-                    MOTOR_CAP_SET_DECELERATION | MOTOR_CAP_CLEAR_FAULT |
-                    MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS;
+                    MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                    MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_GET_VELOCITY |
+                    MOTOR_CAP_GET_POSITION | MOTOR_CAP_GET_ENCODER_POSITION |
+                    MOTOR_CAP_SET_ACCELERATION | MOTOR_CAP_SET_DECELERATION |
+                    MOTOR_CAP_GET_ALARM | MOTOR_CAP_CLEAR_FAULT | MOTOR_CAP_SET_MODE |
+                    MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS;
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     memset(motor, 0, sizeof(*motor));
     motor->endpoint = *endpoint;

@@ -35,19 +35,33 @@ struct motor_register32 {
     uint16_t low_reg;
 };
 
+/*
+ * Modbus 寄存器按高字在前、低字在后的顺序组合 32 位无符号数。
+ * 先组合无符号值，再由调用者决定是否按补码解释为有符号数。
+ */
+static inline uint32_t motor_modbus_u32_from_words(uint16_t high, uint16_t low)
+{
+    return ((uint32_t)high << 16) | (uint32_t)low;
+}
+
+static inline void motor_modbus_u32_to_words(uint32_t value,
+                                              uint16_t *high,
+                                              uint16_t *low)
+{
+    *high = (uint16_t)(value >> 16);
+    *low = (uint16_t)(value & 0xffffU);
+}
+
 static inline int32_t motor_modbus_s32_from_words(uint16_t high, uint16_t low)
 {
-    uint32_t value = ((uint32_t)high << 16) | (uint32_t)low;
-    return (int32_t)value;
+    return (int32_t)motor_modbus_u32_from_words(high, low);
 }
 
 static inline void motor_modbus_s32_to_words(int32_t value,
                                               uint16_t *high,
                                               uint16_t *low)
 {
-    uint32_t raw = (uint32_t)value;
-    *high = (uint16_t)(raw >> 16);
-    *low = (uint16_t)(raw & 0xffffU);
+    motor_modbus_u32_to_words((uint32_t)value, high, low);
 }
 
 #endif /* MOTOR_MODBUS_H */
