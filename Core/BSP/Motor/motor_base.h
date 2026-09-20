@@ -41,15 +41,19 @@ struct motor_base;
 #define MOTOR_CAP_RESET               (1UL << 20)
 #define MOTOR_CAP_CLEAR_FAULT         (1UL << 21)
 
-/* 状态字段有效性标志；下一阶段将与设备状态标志拆分。 */
+/* 反馈字段有效性标志：只有对应数据确实读取成功时才能置位。 */
 #define MOTOR_STATUS_VALID_POSITION       (1UL << 0)
 #define MOTOR_STATUS_VALID_VELOCITY       (1UL << 1)
 #define MOTOR_STATUS_VALID_CURRENT        (1UL << 2)
 #define MOTOR_STATUS_VALID_TEMPERATURE    (1UL << 3)
 #define MOTOR_STATUS_VALID_ALARM          (1UL << 4)
-#define MOTOR_STATUS_TARGET_REACHED       (1UL << 5)
-#define MOTOR_STATUS_FAULT                (1UL << 6)
-#define MOTOR_STATUS_BUSY                 (1UL << 7)
+
+/* 设备状态标志：描述设备状态，不与反馈数据是否有效混用。 */
+#define MOTOR_STATE_ENABLED               (1UL << 0)
+#define MOTOR_STATE_RUNNING               (1UL << 1)
+#define MOTOR_STATE_TARGET_REACHED        (1UL << 2)
+#define MOTOR_STATE_FAULT                 (1UL << 3)
+#define MOTOR_STATE_BUSY                  (1UL << 4)
 
 /* 统一错误语义，驱动层不得把总线错误误报为成功。 */
 enum motor_result {
@@ -66,17 +70,19 @@ enum motor_result {
     MOTOR_ERR_FAULT = -10,
 };
 
-/* 阶段 1 第一部分暂保留旧状态字段，下一提交将拆分有效性和状态。 */
+/*
+ * 电机反馈快照。
+ * valid_fields 表示哪些数值字段来自本次成功读取；state_flags 表示设备状态。
+ * 这样可以区分“真实读到 0”和“该字段没有读取或设备不支持”。
+ */
 struct motor_status {
-    uint32_t flags;
+    uint32_t valid_fields;
+    uint32_t state_flags;
     uint32_t alarm_code;
     int64_t position;
     int32_t velocity;
     int32_t current;
     int32_t temperature;
-    bool enabled;
-    bool running;
-    bool target_reached;
 };
 
 /* 公共生命周期和安全操作。 */
@@ -131,8 +137,9 @@ struct motor_base {
     const struct motor_config_ops *config_ops;
 
     bool is_initialized;
-    bool is_enabled;
-    bool is_running;
+    /* 软件影子状态：只表示最近一次成功下发的命令，不代表实时反馈。 */
+    bool commanded_enabled;
+    bool commanded_running;
     int last_error;
 };
 

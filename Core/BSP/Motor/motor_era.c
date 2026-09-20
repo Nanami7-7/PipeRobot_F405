@@ -113,18 +113,21 @@ static int era_status(struct motor_base *me, struct motor_status *status)
     ret = era_read(self, ERA_REG_REAL_SPEED, &velocity_raw); if (ret != MOTOR_OK) return ret;
     ret = era_read(self, ERA_REG_TEMPERATURE, &temperature); if (ret != MOTOR_OK) return ret;
     ret = era_read_position(self, &position); if (ret != MOTOR_OK) return ret;
-    next.flags = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_CURRENT |
-                 MOTOR_STATUS_VALID_VELOCITY | MOTOR_STATUS_VALID_TEMPERATURE |
-                 MOTOR_STATUS_VALID_POSITION;
+    next.valid_fields = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_CURRENT |
+                        MOTOR_STATUS_VALID_VELOCITY | MOTOR_STATUS_VALID_TEMPERATURE |
+                        MOTOR_STATUS_VALID_POSITION;
     next.alarm_code = alarm;
     next.current = current; /* 手册单位为寄存器原生值，换算为安培属于上层职责。 */
     next.velocity = (int32_t)(velocity_raw / 10U);
     next.temperature = temperature;
     next.position = position;
-    next.enabled = me->is_enabled;
-    next.running = next.velocity != 0;
-    next.target_reached = !next.running;
-    if (alarm != 0U) next.flags |= MOTOR_STATUS_FAULT;
+    if (me->commanded_enabled) next.state_flags |= MOTOR_STATE_ENABLED;
+    if (next.velocity != 0) {
+        next.state_flags |= MOTOR_STATE_RUNNING | MOTOR_STATE_BUSY;
+    } else {
+        next.state_flags |= MOTOR_STATE_TARGET_REACHED;
+    }
+    if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
     *status = next;
     return MOTOR_OK;
 }
@@ -133,7 +136,6 @@ static int era_move_relative(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
     int ret = motor_era_send_relative_position(container_of(me, struct motor_era, base), (int32_t)position);
-    if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
 /* 绝对位置命令使用多圈绝对位置的设备原生单位。 */
@@ -141,7 +143,6 @@ static int era_move_absolute(struct motor_base *me, int64_t position)
 {
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
     int ret = motor_era_send_absolute_position(container_of(me, struct motor_era, base), (int32_t)position);
-    if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
 static int era_set_velocity(struct motor_base *me, int32_t velocity)

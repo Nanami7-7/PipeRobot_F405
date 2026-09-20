@@ -46,8 +46,8 @@ int motor_base_init(struct motor_base *me, const char *name, uint8_t slave_id,
     me->feedback_ops = feedback_ops;
     me->config_ops = config_ops;
     me->is_initialized = false;
-    me->is_enabled = false;
-    me->is_running = false;
+    me->commanded_enabled = false;
+    me->commanded_running = false;
     me->last_error = MOTOR_OK;
     return MOTOR_OK;
 }
@@ -80,8 +80,8 @@ int motor_deinit(struct motor_base *me)
     int ret = me->ops->deinit != NULL ? me->ops->deinit(me) : MOTOR_OK;
     if (ret == MOTOR_OK) {
         me->is_initialized = false;
-        me->is_enabled = false;
-        me->is_running = false;
+        me->commanded_enabled = false;
+        me->commanded_running = false;
     }
     return motor_store_result(me, ret);
 }
@@ -96,7 +96,7 @@ int motor_enable(struct motor_base *me)
         ret = me->ops->enable(me);
     }
     if (ret == MOTOR_OK) {
-        me->is_enabled = true;
+        me->commanded_enabled = true;
     }
     return motor_store_result(me, ret);
 }
@@ -111,8 +111,8 @@ int motor_disable(struct motor_base *me)
         ret = me->ops->disable(me);
     }
     if (ret == MOTOR_OK) {
-        me->is_enabled = false;
-        me->is_running = false;
+        me->commanded_enabled = false;
+        me->commanded_running = false;
     }
     return motor_store_result(me, ret);
 }
@@ -127,7 +127,7 @@ int motor_stop(struct motor_base *me)
         ret = me->ops->stop(me);
     }
     if (ret == MOTOR_OK) {
-        me->is_running = false;
+        me->commanded_running = false;
     }
     return motor_store_result(me, ret);
 }
@@ -142,7 +142,7 @@ int motor_quick_stop(struct motor_base *me)
         ret = me->ops->quick_stop(me);
     }
     if (ret == MOTOR_OK) {
-        me->is_running = false;
+        me->commanded_running = false;
     }
     return motor_store_result(me, ret);
 }
@@ -244,7 +244,7 @@ int motor_get_alarm(struct motor_base *me, uint32_t *alarm)
         if (ret == MOTOR_OK && (me->motion_ops == NULL || me->motion_ops->member == NULL)) \
             ret = MOTOR_ERR_NOT_IMPLEMENTED; \
         if (ret == MOTOR_OK) ret = me->motion_ops->member arguments; \
-        if (ret == MOTOR_OK) me->is_running = true; \
+        if (ret == MOTOR_OK) me->commanded_running = true; \
         return motor_store_result(me, ret); \
     } while (0)
 

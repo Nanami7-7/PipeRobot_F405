@@ -123,15 +123,18 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     ret = stepper_read(self, PMC_REG_STATE, &state); if (ret != MOTOR_OK) return ret;
     ret = stepper_read_s32(self, &s_pmc_motor_position, &position); if (ret != MOTOR_OK) return ret;
     ret = stepper_read_s32(self, &s_pmc_realtime_speed, &velocity); if (ret != MOTOR_OK) return ret;
-    next.flags = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_POSITION | MOTOR_STATUS_VALID_VELOCITY;
+    next.valid_fields = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_POSITION |
+                        MOTOR_STATUS_VALID_VELOCITY;
     next.alarm_code = alarm;
     next.position = position;
     next.velocity = velocity;
-    next.enabled = me->is_enabled;
-    next.running = (state & (1U << 3)) != 0U;
-    next.target_reached = !next.running;
-    if (alarm != 0U) next.flags |= MOTOR_STATUS_FAULT;
-    if (next.running) next.flags |= MOTOR_STATUS_BUSY;
+    if (me->commanded_enabled) next.state_flags |= MOTOR_STATE_ENABLED;
+    if ((state & (1U << 3)) != 0U) {
+        next.state_flags |= MOTOR_STATE_RUNNING | MOTOR_STATE_BUSY;
+    } else {
+        next.state_flags |= MOTOR_STATE_TARGET_REACHED;
+    }
+    if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
     *status = next;
     return MOTOR_OK;
 }
@@ -144,7 +147,6 @@ static int stepper_move_relative(struct motor_base *me, int64_t position)
     if (ret != MOTOR_OK) return ret;
     ret = stepper_check_ready(self);
     if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_relative_position, value);
-    if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
 /* 绝对运动目标值使用 PMC006B6 控制器原生位置单位。 */
@@ -155,7 +157,6 @@ static int stepper_move_absolute(struct motor_base *me, int64_t position)
     if (ret != MOTOR_OK) return ret;
     ret = stepper_check_ready(self);
     if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_absolute_position, value);
-    if (ret == MOTOR_OK) me->is_running = true;
     return ret;
 }
 static int stepper_set_velocity(struct motor_base *me, int32_t velocity)
