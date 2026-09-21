@@ -298,23 +298,34 @@ static int motor_era_set_multiturn_zero(struct motor_era *motor)
 }
 
 static const struct motor_ops era_ops = {
+    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE,
     .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
     /* 手册未确认独立停止协议，不能用“目标速度写 0”代替安全停止。 */
     .stop = NULL, .quick_stop = NULL, .reset = NULL, .clear_fault = NULL,
 };
 static const struct motor_motion_ops era_motion_ops = {
+    .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION |
+                       MOTOR_CAP_HOME,
     .move_relative = era_move_relative, .move_absolute = era_move_absolute,
     .set_velocity = era_set_velocity,
     .set_acceleration = era_set_acceleration, .set_deceleration = NULL,
     .home = era_home,
 };
 static const struct motor_feedback_ops era_feedback_ops = {
+    .capability_mask = MOTOR_CAP_GET_POSITION | MOTOR_CAP_GET_ENCODER_POSITION |
+                       MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_CURRENT |
+                       MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_GET_ALARM |
+                       MOTOR_CAP_GET_STATUS,
     .get_position = era_get_position, .get_encoder_position = era_get_encoder_position,
     .get_velocity = era_get_velocity, .get_current = era_get_current,
     .get_temperature = era_get_temperature, .get_alarm = era_get_alarm,
     .get_status = era_status,
 };
 static const struct motor_config_ops era_config_ops = {
+    .capability_mask = MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                       MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER |
+                       MOTOR_CAP_WRITE_PARAMETER,
     .set_mode = era_set_mode, .get_mode = era_get_mode, .save_parameters = era_save,
     .read_parameter = era_read_parameter, .write_parameter = era_write_parameter,
 };
@@ -323,17 +334,10 @@ static const struct motor_config_ops era_config_ops = {
 int motor_era_init(struct motor_era *motor, const char *name,
                    const struct motor_modbus_endpoint *endpoint)
 {
-    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_MOVE_RELATIVE |
-                    MOTOR_CAP_MOVE_ABSOLUTE | MOTOR_CAP_SET_VELOCITY |
-                    MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION |
-                    MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_SET_ACCELERATION |
-                    MOTOR_CAP_HOME | MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_CURRENT |
-                    MOTOR_CAP_GET_TEMPERATURE | MOTOR_CAP_GET_STATUS | MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
-                    MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER | MOTOR_CAP_CUSTOM_FUNCTION;
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     motor->endpoint = *endpoint;
     motor->cache_valid_fields = 0U;
-    return motor_base_init(&motor->base, name, caps, &era_ops,
+    return motor_base_init(&motor->base, name, &era_ops,
                            &era_motion_ops, &era_feedback_ops, &era_config_ops);
 }
 

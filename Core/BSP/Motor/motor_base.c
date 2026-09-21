@@ -23,54 +23,70 @@ static int motor_store_result(struct motor_base *me, int ret)
  * 这样可以在初始化阶段发现“声明了能力但没有实现”或“实现了但没有声明”的错误。
  */
 static int motor_validate_callback_contract(
-    uint32_t capabilities,
     const struct motor_ops *ops,
     const struct motor_motion_ops *motion_ops,
     const struct motor_feedback_ops *feedback_ops,
     const struct motor_config_ops *config_ops)
 {
-#define MOTOR_VALIDATE_PAIR(capability, group, member)                         \
-    do {                                                                       \
-        const bool declared = (capabilities & (capability)) != 0U;             \
-        const bool implemented = ((group) != NULL && (group)->member != NULL); \
-        if (declared != implemented) {                                         \
-            return MOTOR_ERR_INVALID;                                          \
-        }                                                                      \
+#define MOTOR_VALIDATE_GROUP_MASK(group, legal_mask) \
+    do { \
+        if ((group) != NULL && \
+            (((group)->capability_mask & \
+              ~(motor_capability_mask_t)(legal_mask)) != 0U)) { \
+            return MOTOR_ERR_INVALID; \
+        } \
+    } while (0)
+
+#define MOTOR_VALIDATE_PAIR(group, capability, member) \
+    do { \
+        const bool declared = ((group) != NULL) && \
+                              (((group)->capability_mask & (capability)) != 0U); \
+        const bool implemented = ((group) != NULL) && \
+                                 ((group)->member != NULL); \
+        if (declared != implemented) { \
+            return MOTOR_ERR_INVALID; \
+        } \
     } while (0)
 
     if (ops == NULL || ops->init == NULL) {
         return MOTOR_ERR_INVALID;
     }
 
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_ENABLE, ops, enable);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_DISABLE, ops, disable);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_STOP, ops, stop);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_QUICK_STOP, ops, quick_stop);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_RESET, ops, reset);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_CLEAR_FAULT, ops, clear_fault);
+    MOTOR_VALIDATE_GROUP_MASK(ops, MOTOR_CAP_CONTROL_MASK);
+    MOTOR_VALIDATE_GROUP_MASK(motion_ops, MOTOR_CAP_MOTION_MASK);
+    MOTOR_VALIDATE_GROUP_MASK(feedback_ops, MOTOR_CAP_FEEDBACK_MASK);
+    MOTOR_VALIDATE_GROUP_MASK(config_ops, MOTOR_CAP_CONFIG_MASK);
 
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_MOVE_RELATIVE, motion_ops, move_relative);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_MOVE_ABSOLUTE, motion_ops, move_absolute);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_SET_VELOCITY, motion_ops, set_velocity);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_SET_ACCELERATION, motion_ops, set_acceleration);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_SET_DECELERATION, motion_ops, set_deceleration);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_HOME, motion_ops, home);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_ENABLE, enable);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_DISABLE, disable);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_STOP, stop);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_QUICK_STOP, quick_stop);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_RESET, reset);
+    MOTOR_VALIDATE_PAIR(ops, MOTOR_CAP_CLEAR_FAULT, clear_fault);
 
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_POSITION, feedback_ops, get_position);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_ENCODER_POSITION, feedback_ops, get_encoder_position);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_VELOCITY, feedback_ops, get_velocity);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_CURRENT, feedback_ops, get_current);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_TEMPERATURE, feedback_ops, get_temperature);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_ALARM, feedback_ops, get_alarm);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_STATUS, feedback_ops, get_status);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_MOVE_RELATIVE, move_relative);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_MOVE_ABSOLUTE, move_absolute);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_SET_VELOCITY, set_velocity);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_SET_ACCELERATION, set_acceleration);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_SET_DECELERATION, set_deceleration);
+    MOTOR_VALIDATE_PAIR(motion_ops, MOTOR_CAP_HOME, home);
 
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_SET_MODE, config_ops, set_mode);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_GET_MODE, config_ops, get_mode);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_SAVE_PARAMETERS, config_ops, save_parameters);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_READ_PARAMETER, config_ops, read_parameter);
-    MOTOR_VALIDATE_PAIR(MOTOR_CAP_WRITE_PARAMETER, config_ops, write_parameter);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_POSITION, get_position);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_ENCODER_POSITION, get_encoder_position);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_VELOCITY, get_velocity);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_CURRENT, get_current);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_TEMPERATURE, get_temperature);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_ALARM, get_alarm);
+    MOTOR_VALIDATE_PAIR(feedback_ops, MOTOR_CAP_GET_STATUS, get_status);
+
+    MOTOR_VALIDATE_PAIR(config_ops, MOTOR_CAP_SET_MODE, set_mode);
+    MOTOR_VALIDATE_PAIR(config_ops, MOTOR_CAP_GET_MODE, get_mode);
+    MOTOR_VALIDATE_PAIR(config_ops, MOTOR_CAP_SAVE_PARAMETERS, save_parameters);
+    MOTOR_VALIDATE_PAIR(config_ops, MOTOR_CAP_READ_PARAMETER, read_parameter);
+    MOTOR_VALIDATE_PAIR(config_ops, MOTOR_CAP_WRITE_PARAMETER, write_parameter);
 
 #undef MOTOR_VALIDATE_PAIR
+#undef MOTOR_VALIDATE_GROUP_MASK
     return MOTOR_OK;
 }
 
@@ -113,21 +129,34 @@ static void motor_unlock(struct motor_base *me)
 
 /* 仅初始化公共字段，不在此处访问设备；实际硬件初始化由 ops->init 完成。 */
 int motor_base_init(struct motor_base *me, const char *name,
-                    uint32_t capabilities, const struct motor_ops *ops,
+                    const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
                     const struct motor_feedback_ops *feedback_ops,
                     const struct motor_config_ops *config_ops)
 {
     int ret;
+    motor_capability_mask_t capabilities = 0U;
 
     if (me == NULL || name == NULL || ops == NULL) {
         return MOTOR_ERR_INVALID;
     }
 
-    ret = motor_validate_callback_contract(capabilities, ops, motion_ops,
-                                           feedback_ops, config_ops);
+    ret = motor_validate_callback_contract(ops, motion_ops, feedback_ops,
+                                           config_ops);
     if (ret != MOTOR_OK) {
         return ret;
+    }
+
+    /* 能力由各组 ops 自己声明，基类只负责汇总，避免维护两份清单。 */
+    capabilities = ops->capability_mask;
+    if (motion_ops != NULL) {
+        capabilities |= motion_ops->capability_mask;
+    }
+    if (feedback_ops != NULL) {
+        capabilities |= feedback_ops->capability_mask;
+    }
+    if (config_ops != NULL) {
+        capabilities |= config_ops->capability_mask;
     }
 
     /* 重新构造静态对象时复用已有 mutex；首次构造时创建 mutex。 */
@@ -151,9 +180,13 @@ int motor_base_init(struct motor_base *me, const char *name,
     return MOTOR_OK;
 }
 
-bool motor_has_capability(const struct motor_base *me, uint32_t capability)
+bool motor_has_capability(const struct motor_base *me,
+                          motor_capability_mask_t capability)
 {
-    return me != NULL && (me->capabilities & capability) == capability;
+    if (me == NULL || capability == 0U || (capability & ~MOTOR_CAP_ALL) != 0U) {
+        return false;
+    }
+    return (me->capabilities & capability) == capability;
 }
 
 /* 子类初始化成功后才置位 is_initialized，失败时保持未初始化状态。 */

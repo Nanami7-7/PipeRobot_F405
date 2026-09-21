@@ -116,7 +116,21 @@ struct motor_config_ops {
 
 ### 3.2 能力位和回调契约
 
-驱动在 `motor_base_init()` 中同时提供能力位和 ops 表。基类会检查二者是否一致。例如：
+每组 ops 表通过自己的 `capability_mask` 声明本组实际支持的能力，基类在 `motor_base_init()` 中汇总四组掩码，并检查能力位和回调是否一致。例如：
+
+```c
+static const struct motor_motion_ops stepper_motion_ops = {
+    .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_SET_VELOCITY,
+    .move_relative = stepper_move_relative,
+    .move_absolute = stepper_move_absolute,
+    .set_velocity = stepper_set_velocity,
+};
+```
+
+`MOTOR_CAP_CONTROL_MASK`、`MOTOR_CAP_MOTION_MASK` 等宏表示某组允许出现的能力范围，**不表示该组全部能力都已实现**。每个具体驱动仍只声明自己确实支持、并且有非空回调的能力。
+
+例如：
 
 ```text
 MOTOR_CAP_ENABLE        必须对应 ops->enable
@@ -125,7 +139,9 @@ MOTOR_CAP_GET_POSITION  必须对应 feedback_ops->get_position
 MOTOR_CAP_HOME          必须对应 motion_ops->home
 ```
 
-声明了能力但回调为空，或者提供回调却没有声明能力，初始化都会返回 `MOTOR_ERR_INVALID`。这样可以在启动阶段发现配置错误，而不是运行到空指针后才故障。
+声明了能力但回调为空，提供回调却没有声明能力，或者把某个能力放入错误的 ops 分组，初始化都会返回 `MOTOR_ERR_INVALID`。这样可以在启动阶段发现配置错误，而不是运行到空指针后才故障。
+
+时代电机的 `0x78`、`0x7B` 是 `move_relative()`、`move_absolute()` 的内部协议实现，不单独暴露一个没有类型约束的“通用自定义功能”能力位。
 
 未声明能力的普通可选设置可以没有回调；没有输出参数且不涉及安全动作的可选配置，可以按项目约定静默返回 `MOTOR_OK`。所有读取接口如果没有实现，必须返回 `MOTOR_ERR_NOT_IMPLEMENTED`，不能写入伪造的零值，也不能发送 Modbus 帧。
 
@@ -136,7 +152,7 @@ MOTOR_CAP_HOME          必须对应 motion_ops->home
 ```c
 struct motor_base {
     const char *name;
-    uint32_t capabilities;
+    motor_capability_mask_t capabilities;
 
     const struct motor_ops *ops;
     const struct motor_motion_ops *motion_ops;

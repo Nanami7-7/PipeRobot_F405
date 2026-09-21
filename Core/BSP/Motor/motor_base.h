@@ -25,32 +25,64 @@ struct motor_base;
 #define MOTOR_OBJECT_LOCK_TIMEOUT_MS 100U
 #endif
 
-/* 公共能力位：只描述上层可以安全调用的能力。 */
-#define MOTOR_CAP_ENABLE               (1UL << 0)
-#define MOTOR_CAP_DISABLE              (1UL << 1)
-#define MOTOR_CAP_STOP                 (1UL << 2)
-#define MOTOR_CAP_QUICK_STOP           (1UL << 3)
-#define MOTOR_CAP_MOVE_RELATIVE        (1UL << 4)
-#define MOTOR_CAP_MOVE_ABSOLUTE        (1UL << 5)
-#define MOTOR_CAP_SET_VELOCITY         (1UL << 6)
-#define MOTOR_CAP_GET_VELOCITY         (1UL << 7)
-#define MOTOR_CAP_GET_POSITION         (1UL << 8)
-#define MOTOR_CAP_GET_ENCODER_POSITION (1UL << 9)
-#define MOTOR_CAP_SET_ACCELERATION     (1UL << 10)
-#define MOTOR_CAP_SET_DECELERATION     (1UL << 11)
-#define MOTOR_CAP_HOME                 (1UL << 12)
-#define MOTOR_CAP_GET_ALARM            (1UL << 13)
-#define MOTOR_CAP_GET_CURRENT          (1UL << 14)
-#define MOTOR_CAP_GET_TEMPERATURE      (1UL << 15)
-#define MOTOR_CAP_SET_MODE             (1UL << 16)
-#define MOTOR_CAP_GET_MODE             (1UL << 17)
-#define MOTOR_CAP_SAVE_PARAMETERS      (1UL << 18)
-#define MOTOR_CAP_CUSTOM_FUNCTION      (1UL << 19)
-#define MOTOR_CAP_RESET                (1UL << 20)
-#define MOTOR_CAP_CLEAR_FAULT          (1UL << 21)
-#define MOTOR_CAP_GET_STATUS           (1UL << 22)
-#define MOTOR_CAP_READ_PARAMETER       (1UL << 23)
-#define MOTOR_CAP_WRITE_PARAMETER      (1UL << 24)
+/* 能力位使用固定宽度类型，避免受编译器 int/long 宽度影响。 */
+typedef uint32_t motor_capability_mask_t;
+
+/*
+ * 公共能力位：只描述上层可以安全调用的能力。
+ *
+ * 这些数值一旦发布就不再随意调整。bit 19 曾被临时用于“自定义功能”，
+ * 现在有意保留为空位：时代电机的 0x78/0x7B 只是运动能力的内部协议，
+ * 不应伪装成一个没有公共回调的通用能力。
+ */
+#define MOTOR_CAP_ENABLE               (UINT32_C(1) << 0)
+#define MOTOR_CAP_DISABLE              (UINT32_C(1) << 1)
+#define MOTOR_CAP_STOP                 (UINT32_C(1) << 2)
+#define MOTOR_CAP_QUICK_STOP           (UINT32_C(1) << 3)
+#define MOTOR_CAP_MOVE_RELATIVE        (UINT32_C(1) << 4)
+#define MOTOR_CAP_MOVE_ABSOLUTE        (UINT32_C(1) << 5)
+#define MOTOR_CAP_SET_VELOCITY         (UINT32_C(1) << 6)
+#define MOTOR_CAP_GET_VELOCITY         (UINT32_C(1) << 7)
+#define MOTOR_CAP_GET_POSITION         (UINT32_C(1) << 8)
+#define MOTOR_CAP_GET_ENCODER_POSITION (UINT32_C(1) << 9)
+#define MOTOR_CAP_SET_ACCELERATION     (UINT32_C(1) << 10)
+#define MOTOR_CAP_SET_DECELERATION     (UINT32_C(1) << 11)
+#define MOTOR_CAP_HOME                 (UINT32_C(1) << 12)
+#define MOTOR_CAP_GET_ALARM            (UINT32_C(1) << 13)
+#define MOTOR_CAP_GET_CURRENT          (UINT32_C(1) << 14)
+#define MOTOR_CAP_GET_TEMPERATURE      (UINT32_C(1) << 15)
+#define MOTOR_CAP_SET_MODE             (UINT32_C(1) << 16)
+#define MOTOR_CAP_GET_MODE             (UINT32_C(1) << 17)
+#define MOTOR_CAP_SAVE_PARAMETERS      (UINT32_C(1) << 18)
+#define MOTOR_CAP_RESET                (UINT32_C(1) << 20)
+#define MOTOR_CAP_CLEAR_FAULT          (UINT32_C(1) << 21)
+#define MOTOR_CAP_GET_STATUS           (UINT32_C(1) << 22)
+#define MOTOR_CAP_READ_PARAMETER       (UINT32_C(1) << 23)
+#define MOTOR_CAP_WRITE_PARAMETER      (UINT32_C(1) << 24)
+
+/* 按 ops 分组的合法能力集合，用于初始化阶段自动校验能力和回调的一致性。 */
+#define MOTOR_CAP_CONTROL_MASK \
+    (MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP | \
+     MOTOR_CAP_QUICK_STOP | MOTOR_CAP_RESET | MOTOR_CAP_CLEAR_FAULT)
+
+#define MOTOR_CAP_MOTION_MASK \
+    (MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE | \
+     MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION | \
+     MOTOR_CAP_SET_DECELERATION | MOTOR_CAP_HOME)
+
+#define MOTOR_CAP_FEEDBACK_MASK \
+    (MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_POSITION | \
+     MOTOR_CAP_GET_ENCODER_POSITION | MOTOR_CAP_GET_ALARM | \
+     MOTOR_CAP_GET_CURRENT | MOTOR_CAP_GET_TEMPERATURE | \
+     MOTOR_CAP_GET_STATUS)
+
+#define MOTOR_CAP_CONFIG_MASK \
+    (MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS | \
+     MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER)
+
+#define MOTOR_CAP_ALL \
+    (MOTOR_CAP_CONTROL_MASK | MOTOR_CAP_MOTION_MASK | \
+     MOTOR_CAP_FEEDBACK_MASK | MOTOR_CAP_CONFIG_MASK)
 
 /* 反馈字段有效性标志：只有对应数据确实读取成功时才能置位。 */
 #define MOTOR_STATUS_VALID_POSITION    (1UL << 0)
@@ -98,6 +130,7 @@ struct motor_status {
 
 /* 公共生命周期和安全操作。 */
 struct motor_ops {
+    motor_capability_mask_t capability_mask;
     /* init 是必选回调；motor_base_init 会检查其它能力与回调是否一致。 */
     int (*init)(struct motor_base *me);
     int (*deinit)(struct motor_base *me);
@@ -111,6 +144,7 @@ struct motor_ops {
 
 /* 运动意图接口，参数使用具体设备的原生单位。 */
 struct motor_motion_ops {
+    motor_capability_mask_t capability_mask;
     int (*move_relative)(struct motor_base *me, int64_t position);
     int (*move_absolute)(struct motor_base *me, int64_t position);
     int (*set_velocity)(struct motor_base *me, int32_t velocity);
@@ -121,6 +155,7 @@ struct motor_motion_ops {
 
 /* 反馈接口；读取接口未实现时必须返回 MOTOR_ERR_NOT_IMPLEMENTED。 */
 struct motor_feedback_ops {
+    motor_capability_mask_t capability_mask;
     int (*get_position)(struct motor_base *me, int64_t *position);
     int (*get_encoder_position)(struct motor_base *me, int64_t *position);
     int (*get_velocity)(struct motor_base *me, int32_t *velocity);
@@ -132,6 +167,7 @@ struct motor_feedback_ops {
 
 /* 参数配置接口，不把设备专属参数强行塞入公共 motor_ops。 */
 struct motor_config_ops {
+    motor_capability_mask_t capability_mask;
     int (*set_mode)(struct motor_base *me, uint32_t mode);
     int (*get_mode)(struct motor_base *me, uint32_t *mode);
     int (*save_parameters)(struct motor_base *me);
@@ -141,7 +177,7 @@ struct motor_config_ops {
 
 struct motor_base {
     const char *name;
-    uint32_t capabilities;
+    motor_capability_mask_t capabilities;
     const struct motor_ops *ops;
     const struct motor_motion_ops *motion_ops;
     const struct motor_feedback_ops *feedback_ops;
@@ -158,11 +194,12 @@ struct motor_base {
 };
 
 int motor_base_init(struct motor_base *me, const char *name,
-                    uint32_t capabilities, const struct motor_ops *ops,
+                    const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
                     const struct motor_feedback_ops *feedback_ops,
                     const struct motor_config_ops *config_ops);
-bool motor_has_capability(const struct motor_base *me, uint32_t capability);
+bool motor_has_capability(const struct motor_base *me,
+                          motor_capability_mask_t capability);
 
 int motor_init(struct motor_base *me);
 int motor_deinit(struct motor_base *me);

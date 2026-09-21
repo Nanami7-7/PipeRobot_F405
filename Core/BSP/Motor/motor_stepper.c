@@ -323,22 +323,33 @@ static int stepper_write_parameter(struct motor_base *me, uint16_t address, uint
 }
 
 static const struct motor_ops stepper_ops = {
+    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE |
+                       MOTOR_CAP_STOP | MOTOR_CAP_CLEAR_FAULT,
     .init = stepper_init_op, .deinit = NULL, .enable = stepper_enable,
     .disable = stepper_disable, .stop = stepper_stop, .quick_stop = NULL,
     .reset = NULL, .clear_fault = stepper_clear_fault,
 };
 static const struct motor_motion_ops stepper_motion_ops = {
+    .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION |
+                       MOTOR_CAP_SET_DECELERATION,
     .move_relative = stepper_move_relative, .move_absolute = stepper_move_absolute,
     .set_velocity = stepper_set_velocity,
     .set_acceleration = stepper_set_acceleration, .set_deceleration = stepper_set_deceleration,
     .home = NULL,
 };
 static const struct motor_feedback_ops stepper_feedback_ops = {
+    .capability_mask = MOTOR_CAP_GET_POSITION | MOTOR_CAP_GET_ENCODER_POSITION |
+                       MOTOR_CAP_GET_VELOCITY | MOTOR_CAP_GET_ALARM |
+                       MOTOR_CAP_GET_STATUS,
     .get_position = stepper_get_position, .get_encoder_position = stepper_get_encoder_position,
     .get_velocity = stepper_get_velocity, .get_current = NULL, .get_temperature = NULL,
     .get_alarm = stepper_get_alarm, .get_status = stepper_status,
 };
 static const struct motor_config_ops stepper_config_ops = {
+    .capability_mask = MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                       MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER |
+                       MOTOR_CAP_WRITE_PARAMETER,
     .set_mode = stepper_set_mode, .get_mode = stepper_get_mode, .save_parameters = stepper_save,
     .read_parameter = stepper_read_parameter, .write_parameter = stepper_write_parameter,
 };
@@ -347,17 +358,10 @@ static const struct motor_config_ops stepper_config_ops = {
 int motor_stepper_init(struct motor_stepper *motor, const char *name,
                        const struct motor_modbus_endpoint *endpoint)
 {
-    uint32_t caps = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP |
-                    MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
-                    MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_GET_VELOCITY |
-                    MOTOR_CAP_GET_POSITION | MOTOR_CAP_GET_ENCODER_POSITION |
-                    MOTOR_CAP_SET_ACCELERATION | MOTOR_CAP_SET_DECELERATION |
-                    MOTOR_CAP_GET_ALARM | MOTOR_CAP_GET_STATUS | MOTOR_CAP_CLEAR_FAULT | MOTOR_CAP_SET_MODE |
-                    MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER;
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
     motor->endpoint = *endpoint;
     motor->cache_valid_fields = 0U;
-    return motor_base_init(&motor->base, name, caps, &stepper_ops,
+    return motor_base_init(&motor->base, name, &stepper_ops,
                            &stepper_motion_ops, &stepper_feedback_ops, &stepper_config_ops);
 }
 
