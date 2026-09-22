@@ -175,6 +175,35 @@ function Get-SourceText {
     return Get-Content -LiteralPath $path -Raw
 }
 
+function Get-CFunctionBody {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$FunctionName
+    )
+
+    $namePattern = [regex]::Escape($FunctionName)
+    $signaturePattern = '(?m)^[\t ]*(?:static\s+)?[A-Za-z_][A-Za-z0-9_\s\*]*?\b' +
+                        $namePattern + '\s*\([^;{}]*\)\s*\{'
+    $signature = [regex]::Match($Source, $signaturePattern)
+    if (-not $signature.Success) {
+        throw "找不到 C 函数定义：$FunctionName"
+    }
+
+    $openBrace = $Source.IndexOf('{', $signature.Index)
+    $depth = 0
+    for ($index = $openBrace; $index -lt $Source.Length; $index++) {
+        if ($Source[$index] -eq '{') {
+            $depth++
+        } elseif ($Source[$index] -eq '}') {
+            $depth--
+            if ($depth -eq 0) {
+                return $Source.Substring($openBrace + 1, $index - $openBrace - 1)
+            }
+        }
+    }
+
+    throw "C 函数括号不匹配：$FunctionName"
+}
 Write-Host '=== 时代电机自定义 Modbus 协议向量 ==='
 
 $relativeRequest = New-EraRequestFrame -SlaveId 0x01 -FunctionCode 0x78 -Position 0x2710
@@ -273,4 +302,118 @@ foreach ($pattern in $forbiddenDriverPatterns) {
     }
 }
 
+Write-Host '=== PMC006B6 模式、寄存器与扩展契约 ==='
+
+$stepperSource = Get-SourceText 'Core/BSP/Motor/motor_stepper.c'
+$stepperHeader = Get-SourceText 'Core/BSP/Motor/motor_stepper.h'
+$stepperExtensionHeader = Get-SourceText 'Core/BSP/Motor/motor_stepper_extension.h'
+$boardSource = Get-SourceText 'Core/Board/motors.c'
+$stepperPolicyTable = [regex]::Match(
+    $stepperSource,
+    '(?s)s_stepper_policies\[\]\s*=\s*\{(.*?)\};'
+)
+Assert-True $stepperPolicyTable.Success '步进驱动存在显式的按模式参数策略表'
+$policyRows = [regex]::Matches(
+    $stepperPolicyTable.Groups[1].Value,
+    'STEPPER_PARAMETER_(\w+)\s*,\s*PMC_MODE_MASK_(\w+)\s*,\s*MOTOR_STEPPER_(\w+)'
+)
+$policyMap = @{}
+foreach ($row in $policyRows) {
+    $policyMap["$($row.Groups[1].Value)/$($row.Groups[2].Value)"] = $row.Groups[3].Value
+}
+Assert-Equal 'REQUIRE_IDLE' $policyMap['VELOCITY/POSITION'] `
+    '位置模式速度参数要求电机空闲'
+Assert-Equal 'ALLOW_BUSY' $policyMap['VELOCITY/SPEED'] `
+    '速度模式允许运行中修改速度'
+Assert-Equal 'ALLOW_BUSY_PROFILE' $policyMap['VELOCITY/PROFILE'] `
+    'PP/PV 模式允许运行中修改下一任务速度'
+Assert-Equal 'REQUIRE_IDLE' $policyMap['MODE/ALL'] `
+    '任何工作模式切换都要求电机空闲'
+$applyPolicyBody = Get-CFunctionBody $stepperSource 'stepper_apply_policy'
+Assert-True ($applyPolicyBody -match 'busy_policy\s*!=\s*MOTOR_STEPPER_REQUIRE_IDLE') `
+    '仅 REQUIRE_IDLE 策略触发忙状态拒绝'
+
+Assert-True ($stepperSource -match '(?i)#define\s+PMC_REG_DECELERATION\s+\(\(uint16_t\)0x600BU\)') `
+    '基础减速度寄存器 0x600B 按 16 位寄存器寻址'
+$decelerationBody = Get-CFunctionBody $stepperSource 'stepper_set_deceleration'
+Assert-True ($decelerationBody -match 'stepper_write_u32\s*\(\s*self\s*,\s*&s_pmc_profile_deceleration') `
+    'PP/PV 减速度使用 32 位寄存器对写入'
+Assert-True ($decelerationBody -match 'stepper_write\s*\(\s*self\s*,\s*PMC_REG_DECELERATION\s*,\s*\(uint16_t\)deceleration') `
+    '基础模式减速度使用单个 16 位寄存器写入'
+$writeU32Body = Get-CFunctionBody $stepperSource 'stepper_write_u32'
+Assert-True ($writeU32Body -match '(?s)modbus_bus_write_registers\s*\(.*?map->high_reg.*?words,\s*2U') `
+    '32 位参数通过 0x10 功能码写入两个连续 16 位寄存器'
+
+$absoluteBody = Get-CFunctionBody $stepperSource 'stepper_move_absolute'
+$zeroCheckIndex = $absoluteBody.IndexOf('if (position == 0)')
+$modeReadIndex = $absoluteBody.IndexOf('stepper_get_current_mode')
+$absoluteWriteIndex = $absoluteBody.IndexOf('stepper_write_s32')
+Assert-True ($zeroCheckIndex -ge 0 -and $modeReadIndex -gt $zeroCheckIndex -and
+             $absoluteWriteIndex -gt $zeroCheckIndex) `
+    '绝对位置为零在读取模式或发送 Modbus 请求前被拒绝'
+Assert-True ($stepperHeader -match 'MOTOR_STEPPER_OPEN_LOOP' -and
+             $stepperHeader -match 'MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP') `
+    '步进对象配置显式区分开环与增量闭环硬件类型'
+Assert-True ($boardSource -match '(?s)s_stepper_1_config.*?MOTOR_STEPPER_OPEN_LOOP') `
+    'Board 将 stepper-1 配置为开环'
+Assert-True ($boardSource -match '(?s)s_stepper_2_config.*?MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP') `
+    'Board 将 stepper-2 配置为增量式闭环'
+$openLoopOps = [regex]::Match(
+    $stepperSource,
+    '(?s)stepper_feedback_open_loop_ops\s*=\s*\{(.*?)\};'
+)
+Assert-True ($openLoopOps.Success -and
+             $openLoopOps.Groups[1].Value -match '\.get_encoder_position\s*=\s*NULL' -and
+             $openLoopOps.Groups[1].Value -match '\.get_velocity\s*=\s*NULL') `
+    '开环 profile 不暴露闭环编码器位置和实时速度读取回调'
+Assert-True ($stepperSource -match '(?s)config->hardware_type\s*==\s*MOTOR_STEPPER_OPEN_LOOP\s*\?.*?stepper_feedback_open_loop_ops') `
+    '初始化按硬件类型选择反馈回调表'
+Assert-True ($stepperExtensionHeader -match 'struct motor_stepper_(?:system|basic|safety|gpio|closed_loop|profile|analog|sync|limit|home|offline)_ops') `
+    'PMC006B6 专属功能以分组扩展接口承载'
+
+$profileStatusBody = Get-CFunctionBody $stepperSource 'stepper_profile_read_status'
+$statusBody = Get-CFunctionBody $stepperSource 'stepper_status'
+Assert-True ($stepperSource -match '(?i)PMC_PROFILE_STATUS_TARGET_REACHED_BIT\s+\(\(uint16_t\)\(?\s*(?:1U\s*<<\s*10|0x0?400U)') `
+    'PP/PV 状态字 bit10 定义为目标到达位'
+Assert-True ($profileStatusBody -match 'MOTOR_STEPPER_MODE_PP' -and
+             $profileStatusBody -match 'target_reached' -and
+             $profileStatusBody -match 'PMC_PROFILE_STATUS_TARGET_REACHED_BIT') `
+    '扩展状态仅按 PP 状态字 bit10 报告目标到达'
+$targetReachedAssignments = [regex]::Matches(
+    $statusBody,
+    '(?s)if\s*\(\s*mode\s*==\s*MOTOR_STEPPER_MODE_PP\s*&&.*?PMC_PROFILE_BIT_REACHED.*?\)\s*\{\s*next\.state_flags\s*\|=\s*MOTOR_STATE_TARGET_REACHED;\s*\}'
+)
+Assert-Equal 1 $targetReachedAssignments.Count `
+    '通用 TARGET_REACHED 仅由 PP 模式的设备到位位条件设置'
+
+$broadcastBody = Get-CFunctionBody $busSource 'modbus_bus_broadcast_write_register'
+$syncTriggerBody = Get-CFunctionBody $stepperSource 'stepper_sync_trigger'
+Assert-True ($broadcastBody -match 'address\s*!=\s*0U' -and
+             $broadcastBody -match 'request\[0\]\s*=\s*0U' -and
+             $broadcastBody -match 'request\[1\]\s*=\s*0x06U' -and
+             $broadcastBody -match 'request\[2\]\s*=\s*0U' -and
+             $broadcastBody -match 'request\[3\]\s*=\s*0U') `
+    '广播写接口限制为地址0、功能码0x06和寄存器0'
+Assert-True ($broadcastBody -match 'modbus_send_raw_request' -and
+             $broadcastBody -notmatch 'modbus_receive|receive_confirmation') `
+    '同步广播只发送 RTU 帧且不等待不存在的响应'
+Assert-True ($syncTriggerBody -match 'group_id\s*<<\s*8' -and
+             $syncTriggerBody -match '0x000A' -and
+             $syncTriggerBody -match 'modbus_bus_broadcast_write_register') `
+    '同步触发值由组ID和手册命令0x0A组成'
+Assert-True ($syncTriggerBody -match 'stepper_sync_require_position_mode') `
+    '同步定位触发前校验设备处于位置模式'
+
+$modeReadBody = Get-CFunctionBody $stepperSource 'stepper_get_current_mode'
+Assert-True ($modeReadBody -match '(?s)stepper_read\(self,\s*PMC_REG_MODE.*?if\s*\(ret\s*==\s*MOTOR_OK\)\s*\{\s*self->cached_mode') `
+    '读取模式失败时不会更新模式缓存或有效位'
+$homeStartBody = Get-CFunctionBody $stepperSource 'stepper_home_start'
+Assert-True ($homeStartBody -match 'MOTOR_ERR_NOT_IMPLEMENTED' -and
+             $homeStartBody -notmatch 'stepper_write\s*\(') `
+    '手册未定义回零启动触发时不伪造写寄存器动作'
+$offlineSaveBody = Get-CFunctionBody $stepperSource 'stepper_offline_save'
+$offlineSaveIndex = $offlineSaveBody.IndexOf('PMC_REG_OFFLINE_SAVE')
+$dictionarySaveIndex = $offlineSaveBody.IndexOf('PMC_REG_SAVE')
+Assert-True ($offlineSaveIndex -ge 0 -and $dictionarySaveIndex -gt $offlineSaveIndex) `
+    '离线程序保存先写程序保存命令，再保存对象字典'
 Write-Host "全部验证通过，共 $script:passed 项。"
