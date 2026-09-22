@@ -12,6 +12,7 @@
 
 #include "motor_base.h"
 #include "motor_modbus.h"
+#include "motor_stepper_extension.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -90,6 +91,9 @@ struct motor_stepper {
     uint16_t cached_profile_status;
     uint16_t cached_enable_value;
     uint32_t controller_cache_valid_fields;
+
+    /* 根据 feature_mask 和硬件类型裁剪后的受检扩展句柄。 */
+    struct motor_stepper_extension extension;
 };
 
 int motor_stepper_init(struct motor_stepper *motor, const char *name,

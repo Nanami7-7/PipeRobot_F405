@@ -442,3 +442,23 @@ int motor_write_parameter(struct motor_base *me, uint16_t address, uint32_t valu
 
 #undef CONFIG_GET_CALL
 #undef CONFIG_CALL
+
+/*
+ * PMC006B6 等设备扩展使用的内部锁适配函数。
+ * 它们不改变公共基类接口，只把对象锁规则复用给专属扩展实现。
+ */
+int motor_base_lock_for_extension(struct motor_base *me)
+{
+    int ret = motor_check(me);
+    return ret == MOTOR_OK ? motor_lock(me) : ret;
+}
+
+void motor_base_unlock_for_extension(struct motor_base *me)
+{
+    motor_unlock(me);
+}
+
+int motor_base_store_result_for_extension(struct motor_base *me, int ret)
+{
+    return motor_store_result(me, ret);
+}
