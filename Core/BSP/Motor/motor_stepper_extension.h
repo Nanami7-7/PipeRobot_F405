@@ -33,6 +33,8 @@ struct motor_stepper_profile_control {
     bool immediate;
     bool relative;
     bool halt;
+    /* 0x6070 bit9：保持最终速度；仅在手册定义的模式下有意义。 */
+    bool keep_final_speed;
 };
 
 /* PP/PV 状态字的具名字段。 */
@@ -144,6 +146,7 @@ struct motor_stepper_profile_ops {
                          const struct motor_stepper_profile_control *control);
     int (*read_status)(struct motor_base *base,
                        struct motor_stepper_profile_status *status);
+    /* PP 专用：通过 0x6070 bit4 的 0->1 边沿启动新任务。 */
     int (*start)(struct motor_base *base, bool immediate, bool relative);
     int (*halt)(struct motor_base *base);
 };

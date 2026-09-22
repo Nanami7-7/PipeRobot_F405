@@ -136,6 +136,15 @@ static const struct motor_register32 s_pmc_profile_acceleration = {
 static const struct motor_register32 s_pmc_profile_deceleration = {
     PMC_REG_PROFILE_DECEL, PMC_REG_PROFILE_DECEL + 1U
 };
+static const struct motor_register32 s_pmc_profile_start_speed = {
+    PMC_REG_PROFILE_START_SPEED, PMC_REG_PROFILE_START_SPEED + 1U
+};
+static const struct motor_register32 s_pmc_profile_stop_speed = {
+    PMC_REG_PROFILE_STOP_SPEED, PMC_REG_PROFILE_STOP_SPEED + 1U
+};
+static const struct motor_register32 s_pmc_profile_position = {
+    PMC_REG_PROFILE_POSITION, PMC_REG_PROFILE_POSITION + 1U
+};
 static const struct motor_register32 s_pmc_profile_velocity = {
     PMC_REG_PROFILE_VELOCITY, PMC_REG_PROFILE_VELOCITY + 1U
 };
@@ -814,6 +823,52 @@ static int stepper_require_open_loop(const struct motor_stepper *self)
 {
     return self->config.hardware_type == MOTOR_STEPPER_OPEN_LOOP ?
            MOTOR_OK : MOTOR_ERR_NOT_IMPLEMENTED;
+}
+
+static int stepper_require_closed_loop(const struct motor_stepper *self)
+{
+    return self->config.hardware_type != MOTOR_STEPPER_OPEN_LOOP ?
+           MOTOR_OK : MOTOR_ERR_NOT_IMPLEMENTED;
+}
+
+/* 只有 PP/PV 模式定义了 0x6067~0x6075 和 0x6070/0x6071。 */
+static int stepper_require_profile_mode(struct motor_stepper *self,
+                                        uint32_t *mode)
+{
+    int ret = stepper_get_current_mode(self, mode);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    return (*mode == MOTOR_STEPPER_MODE_PP ||
+            *mode == MOTOR_STEPPER_MODE_PV) ? MOTOR_OK : MOTOR_ERR_INVALID;
+}
+
+static int stepper_read_u8(struct motor_stepper *self,
+                           uint16_t reg,
+                           uint8_t *value)
+{
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ret = stepper_read(self, reg, &raw);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    if (raw > UINT8_MAX) {
+        return MOTOR_ERR_PROTOCOL;
+    }
+    *value = (uint8_t)raw;
+    return MOTOR_OK;
+}
+
+static int stepper_write_u8(struct motor_stepper *self,
+                            uint16_t reg,
+                            uint8_t value)
+{
+    return stepper_write(self, reg, (uint16_t)value);
 }
 
 /* ROM 参数只能在设备空闲且未使能时修改，避免在线改变通信和控制配置。 */
@@ -1616,6 +1671,790 @@ static int stepper_limit_write_lower(struct motor_base *base, int32_t value)
     return stepper_extension_finish(base, ret);
 }
 
+
+/* ---------------- 闭环参数与 PP/PV 扩展 ---------------- */
+
+static int stepper_check_encoder_resolution(const struct motor_stepper *self,
+                                            uint16_t value)
+{
+    static const uint16_t incremental_values[] = {
+        200U, 400U, 500U, 600U, 800U, 1000U,
+        1200U, 1600U, 2000U, 4000U
+    };
+    size_t i;
+
+    if (self->config.hardware_type == MOTOR_STEPPER_ABSOLUTE_CLOSED_LOOP) {
+        /* 手册规定绝对式闭环的编码器分辨率固定为 14。 */
+        return value == 14U ? MOTOR_OK : MOTOR_ERR_RANGE;
+    }
+    for (i = 0U; i < sizeof(incremental_values) / sizeof(incremental_values[0]);
+         ++i) {
+        if (value == incremental_values[i]) {
+            return MOTOR_OK;
+        }
+    }
+    return MOTOR_ERR_RANGE;
+}
+
+static int stepper_closed_loop_read_u16(struct motor_base *base,
+                                        uint16_t reg,
+                                        uint16_t *value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, reg, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_write_u16(struct motor_base *base,
+                                         uint16_t reg,
+                                         uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_require_offline(self);
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_write(self, reg, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_read_u8(struct motor_base *base,
+                                       uint16_t reg,
+                                       uint8_t *value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_u8(self, reg, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_write_u8(struct motor_base *base,
+                                        uint16_t reg,
+                                        uint8_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_require_offline(self);
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_write_u8(self, reg, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_read_encoder_resolution(
+    struct motor_base *base, uint16_t *value)
+{
+    return stepper_closed_loop_read_u16(base, PMC_REG_ENCODER_RESOLUTION, value);
+}
+
+static int stepper_closed_loop_write_encoder_resolution(
+    struct motor_base *base, uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_check_encoder_resolution(self, value);
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_require_offline(self);
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_write(self, PMC_REG_ENCODER_RESOLUTION, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_read_kp(struct motor_base *base, uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_KP, value);
+}
+
+static int stepper_closed_loop_write_kp(struct motor_base *base, uint8_t value)
+{
+    if (value == 0U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_KP, value);
+}
+
+static int stepper_closed_loop_read_ki(struct motor_base *base, uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_KI, value);
+}
+
+static int stepper_closed_loop_write_ki(struct motor_base *base, uint8_t value)
+{
+    if (value == 0U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_KI, value);
+}
+
+static int stepper_closed_loop_read_kd(struct motor_base *base, uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_KD, value);
+}
+
+static int stepper_closed_loop_write_kd(struct motor_base *base, uint8_t value)
+{
+    if (value == 0U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_KD, value);
+}
+
+static int stepper_closed_loop_read_prefilter(struct motor_base *base,
+                                              uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_PREFILTER, value);
+}
+
+static int stepper_closed_loop_write_prefilter(struct motor_base *base,
+                                               uint8_t value)
+{
+    if (value == 0U || value > 128U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_PREFILTER, value);
+}
+
+/*
+ * 手册把 0x605B 标为 U32，但下一项 0x605C 又被定义为堵转长度 U16，
+ * 两者在当前地址表中发生重叠。为避免误写堵转参数，先不伪造 32 位访问；
+ * 待实机或厂家确认地址后再开放该接口。调用不会发送 Modbus 帧。
+ */
+static int stepper_closed_loop_read_postfilter(struct motor_base *base,
+                                               uint32_t *value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_write_postfilter(struct motor_base *base,
+                                                uint32_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value == 0U || value > UINT16_MAX) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_read_stall_length(struct motor_base *base,
+                                                 uint16_t *value)
+{
+    return stepper_closed_loop_read_u16(base, PMC_REG_STALL_LENGTH, value);
+}
+
+static int stepper_closed_loop_write_stall_length(struct motor_base *base,
+                                                  uint16_t value)
+{
+    if (value == 0U || value > 255U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u16(base, PMC_REG_STALL_LENGTH, value);
+}
+
+static int stepper_closed_loop_read_torque_loop(struct motor_base *base,
+                                                uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_TORQUE_LOOP, value);
+}
+
+static int stepper_closed_loop_write_torque_loop(struct motor_base *base,
+                                                 uint8_t value)
+{
+    if (value > 1U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_TORQUE_LOOP, value);
+}
+
+static int stepper_closed_loop_read_auto_powerdown(struct motor_base *base,
+                                                   uint8_t *value)
+{
+    return stepper_closed_loop_read_u8(base, PMC_REG_AUTO_POWERDOWN, value);
+}
+
+static int stepper_closed_loop_write_auto_powerdown(struct motor_base *base,
+                                                    uint8_t value)
+{
+    if (value > 1U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    return stepper_closed_loop_write_u8(base, PMC_REG_AUTO_POWERDOWN, value);
+}
+
+static int stepper_closed_loop_read_encoder_position(
+    struct motor_base *base, int32_t *position)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (position == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_s32(self, &s_pmc_encoder_position, position);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_closed_loop_read_realtime_speed(
+    struct motor_base *base, int32_t *speed)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (speed == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+                                  &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_closed_loop(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_s32(self, &s_pmc_realtime_speed, speed);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_read_u32(struct motor_base *base,
+                                    const struct motor_register32 *map,
+                                    uint32_t *value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_u32(self, map, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_write_u32(struct motor_base *base,
+                                     const struct motor_register32 *map,
+                                     uint32_t value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK) {
+        ret = stepper_write_u32(self, map, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_read_s32(struct motor_base *base,
+                                    const struct motor_register32 *map,
+                                    int32_t *value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_s32(self, map, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_read_acceleration(struct motor_base *base,
+                                             uint32_t *value)
+{
+    return stepper_profile_read_u32(base, &s_pmc_profile_acceleration, value);
+}
+
+static int stepper_profile_write_acceleration(struct motor_base *base,
+                                              uint32_t value)
+{
+    return stepper_profile_write_u32(base, &s_pmc_profile_acceleration, value);
+}
+
+static int stepper_profile_read_deceleration(struct motor_base *base,
+                                             uint32_t *value)
+{
+    return stepper_profile_read_u32(base, &s_pmc_profile_deceleration, value);
+}
+
+static int stepper_profile_write_deceleration(struct motor_base *base,
+                                              uint32_t value)
+{
+    return stepper_profile_write_u32(base, &s_pmc_profile_deceleration, value);
+}
+
+static int stepper_profile_read_start_speed(struct motor_base *base,
+                                            uint32_t *value)
+{
+    return stepper_profile_read_u32(base, &s_pmc_profile_start_speed, value);
+}
+
+static int stepper_profile_write_start_speed(struct motor_base *base,
+                                             uint32_t value)
+{
+    return stepper_profile_write_u32(base, &s_pmc_profile_start_speed, value);
+}
+
+static int stepper_profile_read_stop_speed(struct motor_base *base,
+                                           uint32_t *value)
+{
+    return stepper_profile_read_u32(base, &s_pmc_profile_stop_speed, value);
+}
+
+static int stepper_profile_write_stop_speed(struct motor_base *base,
+                                            uint32_t value)
+{
+    return stepper_profile_write_u32(base, &s_pmc_profile_stop_speed, value);
+}
+
+static int stepper_profile_read_velocity(struct motor_base *base,
+                                         int32_t *value)
+{
+    return stepper_profile_read_s32(base, &s_pmc_profile_velocity, value);
+}
+
+static int stepper_profile_write_velocity(struct motor_base *base,
+                                          int32_t value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK &&
+        mode != MOTOR_STEPPER_MODE_PP && mode != MOTOR_STEPPER_MODE_PV) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK &&
+        (value < -300000 || (value > -150 && value < 150) || value > 300000)) {
+        /* 手册规定运行速度范围为 -300000..-150 或 150..300000。 */
+        ret = MOTOR_ERR_RANGE;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_write_s32(self, &s_pmc_profile_velocity, value);
+    }
+    if (ret == MOTOR_OK) {
+        self->cached_velocity = value;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_read_target_position(struct motor_base *base,
+                                                int32_t *value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret;
+
+    if (value == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK && mode != MOTOR_STEPPER_MODE_PP) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_read_s32(self, &s_pmc_profile_position, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_write_target_position(struct motor_base *base,
+                                                 int32_t value)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK && mode != MOTOR_STEPPER_MODE_PP) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_write_s32(self, &s_pmc_profile_position, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+#define PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT  ((uint16_t)(1U << 4))
+#define PMC_PROFILE_CONTROL_IMMEDIATE_BIT     ((uint16_t)(1U << 5))
+#define PMC_PROFILE_CONTROL_ABSOLUTE_BIT      ((uint16_t)(1U << 6))
+#define PMC_PROFILE_CONTROL_KEEP_SPEED_BIT   ((uint16_t)(1U << 9))
+#define PMC_PROFILE_STATUS_TARGET_REACHED_BIT  ((uint16_t)(1U << 10))
+#define PMC_PROFILE_CONTROL_HALT_BIT         ((uint16_t)(1U << 8))
+#define PMC_PROFILE_STATUS_TARGET_ACK_BIT    ((uint16_t)(1U << 12))
+
+static void stepper_decode_profile_control(
+    uint16_t raw, struct motor_stepper_profile_control *control)
+{
+    memset(control, 0, sizeof(*control));
+    control->new_setpoint = (raw & PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT) != 0U;
+    control->immediate = (raw & PMC_PROFILE_CONTROL_IMMEDIATE_BIT) != 0U;
+    /* bit6=0 表示相对，bit6=1 表示绝对。 */
+    control->relative = (raw & PMC_PROFILE_CONTROL_ABSOLUTE_BIT) == 0U;
+    control->halt = (raw & PMC_PROFILE_CONTROL_HALT_BIT) != 0U;
+    control->keep_final_speed =
+        (raw & PMC_PROFILE_CONTROL_KEEP_SPEED_BIT) != 0U;
+}
+
+static uint16_t stepper_encode_profile_control(
+    uint16_t raw, const struct motor_stepper_profile_control *control)
+{
+    const uint16_t mask = PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT |
+                          PMC_PROFILE_CONTROL_IMMEDIATE_BIT |
+                          PMC_PROFILE_CONTROL_ABSOLUTE_BIT |
+                          PMC_PROFILE_CONTROL_KEEP_SPEED_BIT |
+                          PMC_PROFILE_CONTROL_HALT_BIT;
+
+    raw &= (uint16_t)~mask;
+    if (control->new_setpoint) raw |= PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT;
+    if (control->immediate) raw |= PMC_PROFILE_CONTROL_IMMEDIATE_BIT;
+    if (!control->relative) raw |= PMC_PROFILE_CONTROL_ABSOLUTE_BIT;
+    if (control->keep_final_speed) raw |= PMC_PROFILE_CONTROL_KEEP_SPEED_BIT;
+    if (control->halt) raw |= PMC_PROFILE_CONTROL_HALT_BIT;
+    return raw;
+}
+
+static int stepper_profile_read_control(
+    struct motor_base *base, struct motor_stepper_profile_control *control)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    uint16_t raw;
+    int ret;
+
+    if (control == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, PMC_REG_PROFILE_CONTROL, &raw);
+    }
+    if (ret == MOTOR_OK) {
+        stepper_decode_profile_control(raw, control);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_write_control(
+    struct motor_base *base,
+    const struct motor_stepper_profile_control *control)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    uint16_t raw;
+    int ret;
+
+    if (control == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK && mode == MOTOR_STEPPER_MODE_PP && control->halt) {
+        /* 手册仅在 PV 模式定义 bit8 Halt，PP 模式不能伪造该语义。 */
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, PMC_REG_PROFILE_CONTROL, &raw);
+    }
+    if (ret == MOTOR_OK) {
+        uint16_t previous = raw;
+        raw = stepper_encode_profile_control(raw, control);
+        ret = stepper_write(self, PMC_REG_PROFILE_CONTROL, raw);
+        if (ret == MOTOR_OK && mode == MOTOR_STEPPER_MODE_PP &&
+            (previous & PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT) == 0U &&
+            (raw & PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT) != 0U) {
+            self->base.motion_requested = true;
+        } else if (ret == MOTOR_OK && mode == MOTOR_STEPPER_MODE_PV) {
+            bool was_halted = (previous & PMC_PROFILE_CONTROL_HALT_BIT) != 0U;
+            bool is_halted = (raw & PMC_PROFILE_CONTROL_HALT_BIT) != 0U;
+            if (was_halted && !is_halted) {
+                self->base.motion_requested = true;
+            } else if (!was_halted && is_halted) {
+                self->base.motion_requested = false;
+            }
+        }
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_read_status(
+    struct motor_base *base, struct motor_stepper_profile_status *status)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    struct motor_stepper_profile_status next;
+    uint16_t raw;
+    int ret;
+
+    if (status == NULL) {
+        return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE, &self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, PMC_REG_PROFILE_STATUS, &raw);
+    }
+    if (ret == MOTOR_OK) {
+        memset(&next, 0, sizeof(next));
+        next.raw = raw;
+        /* PP 状态字 bit10 表示到位；PV 模式不使用公共到位语义。 */
+        if (mode == MOTOR_STEPPER_MODE_PP) {
+            next.target_reached =
+                (raw & PMC_PROFILE_STATUS_TARGET_REACHED_BIT) != 0U;
+            /* 手册正文定义 bit12 为目标确认；图示中的 bit2 与正文矛盾。 */
+            next.target_acknowledged =
+                (raw & PMC_PROFILE_STATUS_TARGET_ACK_BIT) != 0U;
+        }
+        *status = next;
+        self->cached_profile_status = raw;
+        self->controller_cache_valid_fields |=
+            MOTOR_STEPPER_CACHE_VALID_PROFILE_STATUS;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_start(struct motor_base *base,
+                                 bool immediate,
+                                 bool relative)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    uint16_t raw;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK && mode != MOTOR_STEPPER_MODE_PP) {
+        /* PV 的启动由 Halt 位 1->0 控制，不适用 PP 新任务触发接口。 */
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, PMC_REG_PROFILE_CONTROL, &raw);
+    }
+    if (ret == MOTOR_OK) {
+        bool was_setpoint =
+            (raw & PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT) != 0U;
+        raw &= (uint16_t)~PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT;
+        if (immediate) raw |= PMC_PROFILE_CONTROL_IMMEDIATE_BIT;
+        else raw &= (uint16_t)~PMC_PROFILE_CONTROL_IMMEDIATE_BIT;
+        if (relative) raw &= (uint16_t)~PMC_PROFILE_CONTROL_ABSOLUTE_BIT;
+        else raw |= PMC_PROFILE_CONTROL_ABSOLUTE_BIT;
+        if (was_setpoint) {
+            /* 已置位时先清零，确保下次写 1 形成手册要求的上升沿。 */
+            ret = stepper_write(self, PMC_REG_PROFILE_CONTROL, raw);
+        }
+        if (ret == MOTOR_OK) {
+            raw |= PMC_PROFILE_CONTROL_NEW_SETPOINT_BIT;
+            ret = stepper_write(self, PMC_REG_PROFILE_CONTROL, raw);
+        }
+    }
+    if (ret == MOTOR_OK) {
+        self->base.motion_requested = true;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_profile_halt(struct motor_base *base)
+{
+    struct motor_stepper *self;
+    uint32_t mode;
+    uint16_t raw;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_PROFILE,
+                                      &self);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_require_profile_mode(self, &mode);
+    if (ret == MOTOR_OK && mode != MOTOR_STEPPER_MODE_PV) {
+        ret = MOTOR_ERR_NOT_IMPLEMENTED;
+    }
+    if (ret == MOTOR_OK) {
+        ret = stepper_read(self, PMC_REG_PROFILE_CONTROL, &raw);
+    }
+    if (ret == MOTOR_OK) {
+        raw |= PMC_PROFILE_CONTROL_HALT_BIT;
+        ret = stepper_write(self, PMC_REG_PROFILE_CONTROL, raw);
+    }
+    if (ret == MOTOR_OK) {
+        self->base.motion_requested = false;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static const struct motor_stepper_closed_loop_ops s_stepper_closed_loop_ops = {
+    .read_encoder_resolution = stepper_closed_loop_read_encoder_resolution,
+    .write_encoder_resolution = stepper_closed_loop_write_encoder_resolution,
+    .read_kp = stepper_closed_loop_read_kp,
+    .write_kp = stepper_closed_loop_write_kp,
+    .read_ki = stepper_closed_loop_read_ki,
+    .write_ki = stepper_closed_loop_write_ki,
+    .read_kd = stepper_closed_loop_read_kd,
+    .write_kd = stepper_closed_loop_write_kd,
+    .read_prefilter = stepper_closed_loop_read_prefilter,
+    .write_prefilter = stepper_closed_loop_write_prefilter,
+    .read_postfilter = stepper_closed_loop_read_postfilter,
+    .write_postfilter = stepper_closed_loop_write_postfilter,
+    .read_stall_length = stepper_closed_loop_read_stall_length,
+    .write_stall_length = stepper_closed_loop_write_stall_length,
+    .read_torque_loop_enable = stepper_closed_loop_read_torque_loop,
+    .write_torque_loop_enable = stepper_closed_loop_write_torque_loop,
+    .read_auto_powerdown_save = stepper_closed_loop_read_auto_powerdown,
+    .write_auto_powerdown_save = stepper_closed_loop_write_auto_powerdown,
+    .read_encoder_position = stepper_closed_loop_read_encoder_position,
+    .read_realtime_speed = stepper_closed_loop_read_realtime_speed
+};
+
+static const struct motor_stepper_profile_ops s_stepper_profile_ops = {
+    .read_acceleration = stepper_profile_read_acceleration,
+    .write_acceleration = stepper_profile_write_acceleration,
+    .read_deceleration = stepper_profile_read_deceleration,
+    .write_deceleration = stepper_profile_write_deceleration,
+    .read_start_speed = stepper_profile_read_start_speed,
+    .write_start_speed = stepper_profile_write_start_speed,
+    .read_stop_speed = stepper_profile_read_stop_speed,
+    .write_stop_speed = stepper_profile_write_stop_speed,
+    .read_velocity = stepper_profile_read_velocity,
+    .write_velocity = stepper_profile_write_velocity,
+    .read_target_position = stepper_profile_read_target_position,
+    .write_target_position = stepper_profile_write_target_position,
+    .read_control = stepper_profile_read_control,
+    .write_control = stepper_profile_write_control,
+    .read_status = stepper_profile_read_status,
+    .start = stepper_profile_start,
+    .halt = stepper_profile_halt
+};
+
 static const struct motor_stepper_safety_ops s_stepper_safety_ops = {
     .read_external_stop_enable = stepper_safety_read_external_stop_enable,
     .write_external_stop_enable = stepper_safety_write_external_stop_enable,
@@ -1727,6 +2566,10 @@ int motor_stepper_init(struct motor_stepper *motor,
         (config->feature_mask & MOTOR_STEPPER_FEATURE_CLOSED_LOOP) != 0U) {
         return MOTOR_ERR_INVALID;
     }
+    if (config->hardware_type != MOTOR_STEPPER_OPEN_LOOP &&
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_CLOSED_LOOP) == 0U) {
+        return MOTOR_ERR_INVALID;
+    }
 
     feedback_ops = config->hardware_type == MOTOR_STEPPER_OPEN_LOOP ?
                    &stepper_feedback_open_loop_ops :
@@ -1772,6 +2615,12 @@ int motor_stepper_init(struct motor_stepper *motor,
     motor->extension.limit =
         (config->feature_mask & MOTOR_STEPPER_FEATURE_LIMIT) != 0U ?
         &s_stepper_limit_ops : NULL;
+    motor->extension.closed_loop =
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_CLOSED_LOOP) != 0U ?
+        &s_stepper_closed_loop_ops : NULL;
+    motor->extension.profile =
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_PROFILE) != 0U ?
+        &s_stepper_profile_ops : NULL;
 
     return MOTOR_OK;
 }
