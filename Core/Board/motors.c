@@ -90,18 +90,21 @@ int motors_board_init(void)
                           BSP_RS485_MODBUS_DATA_BITS, BSP_RS485_MODBUS_STOP_BITS);
     if (ret != MODBUS_BUS_OK) { motors_cleanup(); return motors_map_bus_error(ret); }
     s_bus_initialized = true;
+
     ret = motor_stepper_init(&s_motor_stepper_1, s_stepper_1_config.name,
                              &s_stepper_1_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_1.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     s_stepper_1_initialized = true;
+
     ret = motor_stepper_init(&s_motor_stepper_2, s_stepper_2_config.name,
                              &s_stepper_2_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_2.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     s_stepper_2_initialized = true;
+
     ret = motor_era_init(&s_motor_era, s_era_config.name,
                          &s_era_config.endpoint);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
