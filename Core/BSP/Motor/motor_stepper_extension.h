@@ -44,7 +44,10 @@ struct motor_stepper_profile_status {
     bool target_acknowledged;
 };
 
-/* 离线程序的一条指令。parameter 使用设备定义的原生 32 位参数。 */
+/*
+ * 离线程序指令。手册当前只定义一个 16 位参数字；parameter 用 int32_t
+ * 承载以便显式检查范围，驱动拒绝负数或大于 UINT16_MAX 的值，不截断。
+ */
 struct motor_stepper_offline_instruction {
     uint16_t function;
     uint16_t options;
@@ -187,12 +190,15 @@ struct motor_stepper_home_ops {
     int (*write_speed)(struct motor_base *base, uint32_t value);
     int (*read_distance)(struct motor_base *base, uint32_t *value);
     int (*write_distance)(struct motor_base *base, uint32_t value);
-    int (*read_status)(struct motor_base *base, uint8_t *value);
+    /* 读取完整 0x6001 状态寄存器；手册对 bit8 的定义需实机核对。 */
+    int (*read_status)(struct motor_base *base, uint16_t *value);
+    /* 手册未明确独立的软件启动寄存器，当前实现保守返回 NOT_IMPLEMENTED。 */
     int (*start)(struct motor_base *base);
 };
 
 struct motor_stepper_offline_ops {
     int (*read_count)(struct motor_base *base, uint16_t *value);
+    int (*write_count)(struct motor_base *base, uint16_t value);
     int (*read_pointer)(struct motor_base *base, uint16_t *value);
     int (*write_pointer)(struct motor_base *base, uint16_t value);
     int (*read_instruction)(struct motor_base *base,

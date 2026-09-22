@@ -69,6 +69,14 @@ int modbus_bus_write_registers(struct modbus_bus *bus, uint8_t slave_id,
                                uint16_t address, const uint16_t *data,
                                uint16_t count);
 
+/*
+ * 发送 PMC006B6 同步定位所需的广播单寄存器写命令。
+ * 目前仅允许广播地址 0、寄存器地址 0、功能码 0x06；不等待响应，
+ * 返回成功只表示 RTU 请求已完整交给 UART 发送，不代表从站已执行。
+ */
+int modbus_bus_broadcast_write_register(struct modbus_bus *bus,
+                                        uint16_t address, uint16_t value);
+
 /* 自定义功能码和非标准 RTU 事务必须通过此接口，确保整笔事务持锁。 */
 int modbus_bus_raw_transaction(struct modbus_bus *bus,
                                struct modbus_raw_request *request);

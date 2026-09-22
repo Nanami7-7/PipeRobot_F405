@@ -238,6 +238,48 @@ int modbus_bus_write_registers(struct modbus_bus *bus,
 }
 
 /*
+ * PMC006B6 同步定位仅使用地址 0、功能码 0x06、寄存器 0。
+ * 广播没有响应帧，故不能调用会等待确认的 modbus_write_register()。
+ */
+int modbus_bus_broadcast_write_register(struct modbus_bus *bus,
+                                        uint16_t address, uint16_t value)
+{
+    uint8_t request[6];
+    int ret;
+
+    /* 避免把这个受限接口误用为任意寄存器广播写接口。 */
+    if (address != 0U) {
+        return MODBUS_BUS_ERR_INVALID;
+    }
+
+    ret = modbus_bus_lock(bus);
+    if (ret != MODBUS_BUS_OK) {
+        return ret;
+    }
+
+    request[0] = 0U;       /* Modbus 广播从站地址 */
+    request[1] = 0x06U;    /* 写单个保持寄存器 */
+    request[2] = 0U;       /* 同步控制寄存器地址高字节 */
+    request[3] = 0U;       /* 同步控制寄存器地址低字节 */
+    request[4] = (uint8_t)(value >> 8);
+    request[5] = (uint8_t)(value & 0x00FFU);
+
+    /* raw API 负责补 RTU CRC；此处只发送，不进入响应解析。 */
+    ret = modbus_send_raw_request(bus->ctx, request, (int)sizeof(request));
+    if (ret < 0) {
+        ret = modbus_bus_map_error();
+    } else if (ret != 8) {
+        /* RTU 广播帧应为地址+功能码+数据+CRC，共 8 字节。 */
+        ret = MODBUS_BUS_ERR_IO;
+    } else {
+        ret = MODBUS_BUS_OK;
+    }
+
+    modbus_bus_unlock(bus);
+    return ret;
+}
+
+/*
  * 自定义功能码也必须经过统一的地址、功能码、异常响应和长度校验。
  * request_data 不包含地址、功能码和 CRC；response_data 返回完整 RTU 帧。
  */
