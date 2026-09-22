@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include "motor_base.h"
 #include "motor_modbus.h"
+#include "motor_stepper.h"
 
 
 /* Board 层集中保存实例身份；寄存器映射仍由具体驱动维护。 */
@@ -18,6 +19,7 @@
 struct motor_board_config {
     const char *name;
     struct motor_modbus_endpoint endpoint;
+    struct motor_stepper_config stepper_config;
 };
 
 #ifdef __cplusplus

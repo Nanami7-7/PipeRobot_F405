@@ -31,11 +31,28 @@ struct motor_base *g_motor_stepper_1;
 struct motor_base *g_motor_stepper_2;
 struct motor_base *g_motor_era;
 
+#define MOTOR_STEPPER_COMMON_FEATURES \
+    (MOTOR_STEPPER_FEATURE_SYSTEM | MOTOR_STEPPER_FEATURE_BASIC | \
+     MOTOR_STEPPER_FEATURE_SAFETY | MOTOR_STEPPER_FEATURE_GPIO | \
+     MOTOR_STEPPER_FEATURE_PROFILE | MOTOR_STEPPER_FEATURE_ANALOG | \
+     MOTOR_STEPPER_FEATURE_SYNC | MOTOR_STEPPER_FEATURE_LIMIT | \
+     MOTOR_STEPPER_FEATURE_HOME | MOTOR_STEPPER_FEATURE_OFFLINE)
+
 static const struct motor_board_config s_stepper_1_config = {
-    .name = "stepper-1", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_1_SLAVE_ID }
+    .name = "stepper-1",
+    .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_1_SLAVE_ID },
+    .stepper_config = {
+        .hardware_type = MOTOR_STEPPER_OPEN_LOOP,
+        .feature_mask = MOTOR_STEPPER_COMMON_FEATURES
+    }
 };
 static const struct motor_board_config s_stepper_2_config = {
-    .name = "stepper-2", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_2_SLAVE_ID }
+    .name = "stepper-2",
+    .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_2_SLAVE_ID },
+    .stepper_config = {
+        .hardware_type = MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP,
+        .feature_mask = MOTOR_STEPPER_COMMON_FEATURES | MOTOR_STEPPER_FEATURE_CLOSED_LOOP
+    }
 };
 static const struct motor_board_config s_era_config = {
     .name = "era-motor", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_ERA_SLAVE_ID }
@@ -92,14 +109,16 @@ int motors_board_init(void)
     s_bus_initialized = true;
 
     ret = motor_stepper_init(&s_motor_stepper_1, s_stepper_1_config.name,
-                             &s_stepper_1_config.endpoint);
+                             &s_stepper_1_config.endpoint,
+                             &s_stepper_1_config.stepper_config);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_1.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     s_stepper_1_initialized = true;
 
     ret = motor_stepper_init(&s_motor_stepper_2, s_stepper_2_config.name,
-                             &s_stepper_2_config.endpoint);
+                             &s_stepper_2_config.endpoint,
+                             &s_stepper_2_config.stepper_config);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
     ret = motor_init(&s_motor_stepper_2.base);
     if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
