@@ -139,6 +139,19 @@ static const struct motor_register32 s_pmc_profile_deceleration = {
 static const struct motor_register32 s_pmc_profile_velocity = {
     PMC_REG_PROFILE_VELOCITY, PMC_REG_PROFILE_VELOCITY + 1U
 };
+static const struct motor_register32 s_pmc_gpio_configuration = {
+    PMC_REG_GPIO_CONFIGURATION, PMC_REG_GPIO_CONFIGURATION + 1U
+};
+static const struct motor_register32 s_pmc_limit_upper = {
+    PMC_REG_LIMIT_UPPER, PMC_REG_LIMIT_UPPER + 1U
+};
+static const struct motor_register32 s_pmc_limit_lower = {
+    PMC_REG_LIMIT_LOWER, PMC_REG_LIMIT_LOWER + 1U
+};
+
+/* 方向寄存器中可配置的 GPIO 位；EXT、编码器输入和保留位不可配置。 */
+#define PMC_GPIO_DIRECTION_WRITABLE_MASK \
+    ((uint16_t)(UINT16_C(0x007FU) | UINT16_C(0x3800U)))
 
 /* 把总线错误转换为电机公共错误，避免上层依赖 libmodbus 的 errno。 */
 static int stepper_map_bus_error(int ret)
@@ -193,6 +206,19 @@ static int stepper_read_s32(struct motor_stepper *self,
         self->endpoint.bus, self->endpoint.slave_id, map->high_reg, words, 2U));
     if (ret == MOTOR_OK) {
         *value = motor_modbus_s32_from_words(words[0], words[1]);
+    }
+    return ret;
+}
+
+static int stepper_read_u32(struct motor_stepper *self,
+                            const struct motor_register32 *map,
+                            uint32_t *value)
+{
+    uint16_t words[2];
+    int ret = stepper_map_bus_error(modbus_bus_read_holding(
+        self->endpoint.bus, self->endpoint.slave_id, map->high_reg, words, 2U));
+    if (ret == MOTOR_OK) {
+        *value = motor_modbus_u32_from_words(words[0], words[1]);
     }
     return ret;
 }
@@ -1265,6 +1291,360 @@ static int stepper_basic_write_terminate(struct motor_base *base, uint8_t value)
     return stepper_extension_finish(base, ret);
 }
 
+/* ---------------- 外部急停、GPIO 和软限位 ---------------- */
+
+/* 外部急停参数属于 ROM 配置，运动过程中不修改，避免改变正在生效的安全策略。 */
+static int stepper_safety_read_external_stop_enable(struct motor_base *base,
+                                                    uint16_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_EXT_STOP_ENABLE, &raw);
+    if (ret == MOTOR_OK && raw > 3U) ret = MOTOR_ERR_PROTOCOL;
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_write_external_stop_enable(struct motor_base *base,
+                                                     uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value > 3U) return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_EXT_STOP_ENABLE, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_read_external_stop_trigger(struct motor_base *base,
+                                                     uint16_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_EXT_STOP_TRIGGER, &raw);
+    if (ret == MOTOR_OK && raw > 3U) ret = MOTOR_ERR_PROTOCOL;
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_write_external_stop_trigger(struct motor_base *base,
+                                                      uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value > 3U) return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_EXT_STOP_TRIGGER, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_read_debounce(struct motor_base *base, uint8_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_STOP_DEBOUNCE, &raw);
+    if (ret == MOTOR_OK && raw > 200U) ret = MOTOR_ERR_PROTOCOL;
+    if (ret == MOTOR_OK) *value = (uint8_t)raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_write_debounce(struct motor_base *base, uint8_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value > 200U) return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_STOP_DEBOUNCE, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_read_controller_status(
+    struct motor_base *base,
+    struct motor_stepper_controller_status *status)
+{
+    struct motor_stepper *self;
+    struct motor_stepper_controller_status next;
+    uint16_t raw_mode = 0U;
+    uint32_t mode;
+    int ret;
+
+    if (status == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    memset(&next, 0, sizeof(next));
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+
+    ret = stepper_read(self, PMC_REG_ERROR, &next.alarm_status);
+    if (ret == MOTOR_OK) ret = stepper_read(self, PMC_REG_STATE,
+                                             &next.controller_state);
+    if (ret == MOTOR_OK) ret = stepper_read(self, PMC_REG_ENABLE,
+                                             &next.enable_value);
+    if (ret == MOTOR_OK) ret = stepper_read(self, PMC_REG_MODE, &raw_mode);
+    if (ret == MOTOR_OK) {
+        mode = raw_mode;
+        if (mode == MOTOR_STEPPER_MODE_PP || mode == MOTOR_STEPPER_MODE_PV) {
+            /* PP/PV 状态字只在对应模式下有定义；其它模式返回零但不解释其含义。 */
+            ret = stepper_read(self, PMC_REG_PROFILE_STATUS,
+                               &next.profile_status);
+        }
+    }
+
+    if (ret == MOTOR_OK) {
+        self->cached_controller_state = next.controller_state;
+        self->cached_alarm_status = next.alarm_status;
+        self->cached_enable_value = next.enable_value;
+        self->controller_cache_valid_fields =
+            MOTOR_STEPPER_CACHE_VALID_CONTROLLER_STATE |
+            MOTOR_STEPPER_CACHE_VALID_ALARM_STATUS |
+            MOTOR_STEPPER_CACHE_VALID_ENABLE_VALUE;
+        if (mode == MOTOR_STEPPER_MODE_PP || mode == MOTOR_STEPPER_MODE_PV) {
+            self->cached_profile_status = next.profile_status;
+            self->controller_cache_valid_fields |=
+                MOTOR_STEPPER_CACHE_VALID_PROFILE_STATUS;
+        } else {
+            self->controller_cache_valid_fields &=
+                ~MOTOR_STEPPER_CACHE_VALID_PROFILE_STATUS;
+        }
+        *status = next;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_safety_clear_controller_status(struct motor_base *base,
+                                                  uint16_t mask)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (mask == 0U) return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_SAFETY, &self);
+    if (ret != MOTOR_OK) return ret;
+
+    /* 手册明确的清除语义位于错误状态寄存器；不猜测只读状态寄存器的写法。 */
+    ret = stepper_write(self, PMC_REG_ERROR, mask);
+    if (ret == MOTOR_OK &&
+        (self->controller_cache_valid_fields &
+         MOTOR_STEPPER_CACHE_VALID_ALARM_STATUS) != 0U) {
+        self->cached_alarm_status &= (uint16_t)~mask;
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_read_direction(struct motor_base *base, uint16_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_GPIO_DIRECTION, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_write_direction(struct motor_base *base, uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if ((value & (uint16_t)~PMC_GPIO_DIRECTION_WRITABLE_MASK) != 0U) {
+        return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    }
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_GPIO_DIRECTION, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_read_configuration(struct motor_base *base,
+                                           uint32_t *value)
+{
+    struct motor_stepper *self;
+    uint32_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read_u32(self, &s_pmc_gpio_configuration, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_write_configuration(struct motor_base *base,
+                                            uint32_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    /* 手册的范围描述与最高 GPIO 位定义不一致，故不擅自截断高位。 */
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) {
+        ret = stepper_write_u32(self, &s_pmc_gpio_configuration, value);
+    }
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_read_value(struct motor_base *base, uint16_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_GPIO_VALUE, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_gpio_write_value(struct motor_base *base, uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_GPIO, &self);
+
+    if (ret != MOTOR_OK) return ret;
+    /* GPIO 值是 RAM 输出，允许在设备空闲/运行时写入；输入位由设备忽略。 */
+    ret = stepper_write(self, PMC_REG_GPIO_VALUE, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_read_enable(struct motor_base *base, uint16_t *value)
+{
+    struct motor_stepper *self;
+    uint16_t raw = 0U;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read(self, PMC_REG_LIMIT_ENABLE, &raw);
+    if (ret == MOTOR_OK && raw > 3U) ret = MOTOR_ERR_PROTOCOL;
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_write_enable(struct motor_base *base, uint16_t value)
+{
+    struct motor_stepper *self;
+    int ret;
+
+    if (value > 3U) return stepper_extension_error(base, MOTOR_ERR_RANGE);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_LIMIT_ENABLE, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_read_upper(struct motor_base *base, int32_t *value)
+{
+    struct motor_stepper *self;
+    int32_t raw = 0;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read_s32(self, &s_pmc_limit_upper, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_write_upper(struct motor_base *base, int32_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_limit_upper, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_read_lower(struct motor_base *base, int32_t *value)
+{
+    struct motor_stepper *self;
+    int32_t raw = 0;
+    int ret;
+
+    if (value == NULL) return stepper_extension_error(base, MOTOR_ERR_INVALID);
+    ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_read_s32(self, &s_pmc_limit_lower, &raw);
+    if (ret == MOTOR_OK) *value = raw;
+    return stepper_extension_finish(base, ret);
+}
+
+static int stepper_limit_write_lower(struct motor_base *base, int32_t value)
+{
+    struct motor_stepper *self;
+    int ret = stepper_extension_begin(base, MOTOR_STEPPER_FEATURE_LIMIT, &self);
+
+    if (ret != MOTOR_OK) return ret;
+    ret = stepper_require_idle(self);
+    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_limit_lower, value);
+    return stepper_extension_finish(base, ret);
+}
+
+static const struct motor_stepper_safety_ops s_stepper_safety_ops = {
+    .read_external_stop_enable = stepper_safety_read_external_stop_enable,
+    .write_external_stop_enable = stepper_safety_write_external_stop_enable,
+    .read_external_stop_trigger = stepper_safety_read_external_stop_trigger,
+    .write_external_stop_trigger = stepper_safety_write_external_stop_trigger,
+    .read_debounce_ms = stepper_safety_read_debounce,
+    .write_debounce_ms = stepper_safety_write_debounce,
+    .read_controller_status = stepper_safety_read_controller_status,
+    .clear_controller_status = stepper_safety_clear_controller_status
+};
+
+static const struct motor_stepper_gpio_ops s_stepper_gpio_ops = {
+    .read_direction = stepper_gpio_read_direction,
+    .write_direction = stepper_gpio_write_direction,
+    .read_configuration = stepper_gpio_read_configuration,
+    .write_configuration = stepper_gpio_write_configuration,
+    .read_value = stepper_gpio_read_value,
+    .write_value = stepper_gpio_write_value
+};
+
+static const struct motor_stepper_limit_ops s_stepper_limit_ops = {
+    .read_enable = stepper_limit_read_enable,
+    .write_enable = stepper_limit_write_enable,
+    .read_upper = stepper_limit_read_upper,
+    .write_upper = stepper_limit_write_upper,
+    .read_lower = stepper_limit_read_lower,
+    .write_lower = stepper_limit_write_lower
+};
+
 static const struct motor_stepper_system_ops s_stepper_system_ops = {
     .read_node_id = stepper_system_read_node_id,
     .write_node_id_offline = stepper_system_write_node_id_offline,
@@ -1383,6 +1763,15 @@ int motor_stepper_init(struct motor_stepper *motor,
     motor->extension.basic =
         (config->feature_mask & MOTOR_STEPPER_FEATURE_BASIC) != 0U ?
         &s_stepper_basic_ops : NULL;
+    motor->extension.safety =
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_SAFETY) != 0U ?
+        &s_stepper_safety_ops : NULL;
+    motor->extension.gpio =
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_GPIO) != 0U ?
+        &s_stepper_gpio_ops : NULL;
+    motor->extension.limit =
+        (config->feature_mask & MOTOR_STEPPER_FEATURE_LIMIT) != 0U ?
+        &s_stepper_limit_ops : NULL;
 
     return MOTOR_OK;
 }
