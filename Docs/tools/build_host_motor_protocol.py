@@ -1,4 +1,5 @@
 from pathlib import Path
+import os
 import re
 import textwrap
 from xml.sax.saxutils import escape
@@ -18,7 +19,8 @@ from reportlab.platypus.tableofcontents import TableOfContents
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "Docs" / "上位机电机控制通信协议_V1.0.md"
-OUTPUT = ROOT / "output" / "pdf" / "上位机电机控制通信协议规范_V1.0.pdf"
+DEFAULT_OUTPUT = ROOT / "output" / "pdf" / "上位机电机控制通信协议规范_V1.0.pdf"
+OUTPUT = Path(os.environ.get("HOST_MOTOR_PROTOCOL_OUTPUT", DEFAULT_OUTPUT)).resolve()
 OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
 FONT_REG = Path(r"C:\Windows\Fonts\msyh.ttc")
@@ -36,23 +38,25 @@ if CODE_FONT_PATH.exists():
 else:
     CODE_FONT = "Courier"
 
-NAVY = colors.HexColor("#12304A")
-NAVY_2 = colors.HexColor("#1B4562")
-TEAL = colors.HexColor("#19A89A")
-PALE = colors.HexColor("#EEF5F8")
-LINE = colors.HexColor("#CBD8E0")
-INK = colors.HexColor("#1F2D38")
-MUTED = colors.HexColor("#597080")
-AMBER = colors.HexColor("#FFF4D6")
-RED_PALE = colors.HexColor("#FCE8E6")
-GREEN_PALE = colors.HexColor("#E4F4EF")
+NAVY = colors.HexColor("#C94C3D")
+NAVY_2 = colors.HexColor("#8F3D35")
+TEAL = colors.HexColor("#E58A36")
+PALE = colors.HexColor("#EAF3F8")
+LINE = colors.HexColor("#C9D9E2")
+INK = colors.HexColor("#29363E")
+MUTED = colors.HexColor("#647780")
+PURPLE = colors.HexColor("#72529A")
+PURPLE_PALE = colors.HexColor("#F1ECF7")
+RED_PALE = colors.HexColor("#FCE8E5")
+CODE_BG = colors.HexColor("#202B36")
 PAGE_W, PAGE_H = A4
 
 styles = getSampleStyleSheet()
 styles.add(ParagraphStyle(name="BodyCN", fontName=BODY_FONT, fontSize=8.55, leading=13.2, textColor=INK, spaceAfter=5.2, wordWrap="CJK"))
-styles.add(ParagraphStyle(name="TitleCN", fontName=BOLD_FONT, fontSize=27, leading=36, textColor=colors.white, alignment=TA_LEFT, spaceAfter=12, wordWrap="CJK"))
-styles.add(ParagraphStyle(name="CoverSub", fontName=BODY_FONT, fontSize=13, leading=21, textColor=colors.HexColor("#C7E7E5"), spaceAfter=8, wordWrap="CJK"))
-styles.add(ParagraphStyle(name="CoverMeta", fontName=BODY_FONT, fontSize=9, leading=15, textColor=colors.HexColor("#E6F0F4"), wordWrap="CJK"))
+styles.add(ParagraphStyle(name="TitleCN", fontName=BOLD_FONT, fontSize=27, leading=36, textColor=NAVY, alignment=TA_LEFT, spaceAfter=12, wordWrap="CJK"))
+styles.add(ParagraphStyle(name="CoverEyebrow", fontName=BOLD_FONT, fontSize=9, leading=13, textColor=TEAL, spaceAfter=7, wordWrap="CJK"))
+styles.add(ParagraphStyle(name="CoverSub", fontName=BODY_FONT, fontSize=13, leading=21, textColor=NAVY_2, spaceAfter=8, wordWrap="CJK"))
+styles.add(ParagraphStyle(name="CoverMeta", fontName=BODY_FONT, fontSize=9, leading=15, textColor=MUTED, wordWrap="CJK"))
 styles.add(ParagraphStyle(name="H1CN", fontName=BOLD_FONT, fontSize=16.5, leading=23, textColor=NAVY, spaceBefore=4, spaceAfter=10, keepWithNext=True, wordWrap="CJK"))
 styles.add(ParagraphStyle(name="H2CN", fontName=BOLD_FONT, fontSize=11.6, leading=17, textColor=NAVY_2, spaceBefore=9, spaceAfter=5.5, keepWithNext=True, wordWrap="CJK"))
 styles.add(ParagraphStyle(name="H3CN", fontName=BOLD_FONT, fontSize=9.5, leading=14, textColor=TEAL, spaceBefore=7, spaceAfter=4, keepWithNext=True, wordWrap="CJK"))
@@ -73,53 +77,72 @@ def inline_markup(text):
 
 
 class FrameDiagram(Flowable):
-    def __init__(self, kind="frame"):
+    """绘制帧字段示意图；不呈现设备内部驱动或总线实现结构。"""
+    def __init__(self):
         super().__init__()
-        self.kind = kind
         self.width = 500
-        self.height = 77 if kind == "frame" else 88
+        self.height = 77
 
     def draw(self):
         c = self.canv
-        if self.kind == "frame":
-            parts = [("A5 5A", "SYNC\n2 B", NAVY), ("VER", "1 B", TEAL), ("TYPE", "1 B", TEAL), ("SEQ", "2 B LE", NAVY_2), ("CMD", "1 B", TEAL), ("AXIS", "1 B", TEAL), ("LEN", "2 B LE", NAVY_2), ("PAYLOAD", "0..64 B", TEAL), ("CRC16", "2 B LE", NAVY)]
-            widths = [48, 37, 39, 47, 39, 39, 45, 150, 49]
-            x = 0
-            for (title, sub, fill), w in zip(parts, widths):
-                c.setFillColor(fill); c.roundRect(x, 27, w-2, 37, 4, fill=1, stroke=0)
-                c.setFillColor(colors.white); c.setFont(BOLD_FONT, 7.4); c.drawCentredString(x+(w-2)/2, 49, title)
-                c.setFont(BODY_FONT, 6.4); c.drawCentredString(x+(w-2)/2, 36, sub)
-                x += w
-            c.setStrokeColor(TEAL); c.setLineWidth(1.5); c.line(86, 15, 452, 15)
-            c.line(86, 15, 86, 21); c.line(452, 15, 452, 21)
-            c.setFillColor(MUTED); c.setFont(BODY_FONT, 7); c.drawCentredString(269, 3, "CRC 覆盖 version 至 payload；不覆盖帧头")
-        else:
-            c.setFillColor(NAVY); c.roundRect(4, 54, 492, 27, 5, fill=1, stroke=0)
-            c.setFillColor(colors.white); c.setFont(BOLD_FONT, 9); c.drawString(18, 64, "PC / USB-TTL  ->  USART1  ->  MCU 命令层")
-            c.setFillColor(TEAL); c.roundRect(24, 9, 452, 27, 5, fill=1, stroke=0)
-            c.setFillColor(colors.white); c.setFont(BOLD_FONT, 8.7); c.drawString(39, 19, "motor_base / 设备驱动  ->  modbus_bus  ->  USART3 / RS485")
-            c.setStrokeColor(colors.HexColor("#77A5B7")); c.setLineWidth(1.2)
-            c.line(250, 53, 250, 39); c.line(250, 39, 250, 36)
-            c.setFillColor(MUTED); c.setFont(BODY_FONT, 7); c.drawRightString(493, 42, "115200 8N1")
-            c.drawRightString(493, 2, "19200 8N1 - 自动收发")
+        parts = [("A5 5A", "帧头 2 B", NAVY), ("VER", "1 B", TEAL),
+                 ("TYPE", "1 B", TEAL), ("SEQ", "2 B LE", NAVY_2),
+                 ("CMD", "1 B", TEAL), ("AXIS", "1 B", TEAL),
+                 ("LEN", "2 B LE", NAVY_2), ("PAYLOAD", "0..64 B", NAVY_2),
+                 ("CRC16", "2 B LE", NAVY)]
+        widths = [48, 35, 38, 46, 37, 37, 43, 163, 46]
+        x = 0
+        for (title, sub, fill), w in zip(parts, widths):
+            c.setFillColor(fill)
+            c.roundRect(x, 27, w-2, 37, 4, fill=1, stroke=0)
+            c.setFillColor(colors.white)
+            c.setFont(BOLD_FONT, 7.4)
+            c.drawCentredString(x+(w-2)/2, 49, title)
+            c.setFont(BODY_FONT, 6.4)
+            c.drawCentredString(x+(w-2)/2, 36, sub)
+            x += w
+        c.setStrokeColor(TEAL)
+        c.setLineWidth(1.5)
+        c.line(88, 15, 454, 15)
+        c.line(88, 15, 88, 21)
+        c.line(454, 15, 454, 21)
+        c.setFillColor(MUTED)
+        c.setFont(BODY_FONT, 7)
+        c.drawCentredString(270, 3, "CRC 覆盖 version 至 payload；不覆盖帧头")
 
 
 class CoverArt(Flowable):
+    """以命令类别展示本规范覆盖范围。"""
     def __init__(self):
-        super().__init__(); self.width = 450; self.height = 118
+        super().__init__()
+        self.width = 450
+        self.height = 118
+
     def draw(self):
         c = self.canv
-        c.setFillColor(colors.HexColor("#244D67")); c.roundRect(0, 8, self.width, 98, 10, fill=1, stroke=0)
-        c.setFillColor(TEAL); c.roundRect(0, 8, 7, 98, 3, fill=1, stroke=0)
-        labels = [("01", "设备信息"), ("10/11", "使能控制"), ("20-22", "运动请求"), ("30/31", "停止边界"), ("40", "状态反馈")]
-        x = 19
+        c.setFillColor(PALE)
+        c.roundRect(0, 8, self.width, 98, 9, fill=1, stroke=0)
+        c.setFillColor(NAVY)
+        c.roundRect(0, 8, 6, 98, 3, fill=1, stroke=0)
+        labels = [("01", "设备信息"), ("10/11", "使能控制"),
+                  ("20-22", "运动请求"), ("30/31", "停止边界"),
+                  ("40", "状态反馈")]
+        x = 18
         for code, label in labels:
-            c.setFillColor(colors.HexColor("#1B3C53")); c.roundRect(x, 44, 75, 43, 5, fill=1, stroke=0)
-            c.setFillColor(colors.HexColor("#72D4CA")); c.setFont(CODE_FONT, 8); c.drawString(x+8, 70, code)
-            c.setFillColor(colors.white); c.setFont(BODY_FONT, 7.4); c.drawString(x+8, 54, label)
+            c.setFillColor(colors.white)
+            c.roundRect(x, 43, 76, 45, 5, fill=1, stroke=0)
+            c.setStrokeColor(LINE)
+            c.roundRect(x, 43, 76, 45, 5, fill=0, stroke=1)
+            c.setFillColor(NAVY)
+            c.setFont(CODE_FONT, 8)
+            c.drawString(x+8, 70, code)
+            c.setFillColor(INK)
+            c.setFont(BODY_FONT, 7.4)
+            c.drawString(x+8, 55, label)
             x += 84
-        c.setFillColor(colors.HexColor("#C5D8E1")); c.setFont(BODY_FONT, 7.4)
-        c.drawString(20, 23, "协议设计基线  |  先校验、再执行  |  ACK 不等于运动完成")
+        c.setFillColor(MUTED)
+        c.setFont(BODY_FONT, 7.4)
+        c.drawString(19, 23, "上位机使用规范  |  先校验、再解析  |  ACK 不等于运动完成")
 
 
 class MotorDoc(BaseDocTemplate):
@@ -130,21 +153,40 @@ class MotorDoc(BaseDocTemplate):
         self.addPageTemplates([PageTemplate(id="Cover", frames=cover, onPage=self.cover_page), PageTemplate(id="Body", frames=body, onPage=self.body_page)])
 
     def cover_page(self, canvas, doc):
-        canvas.saveState(); canvas.setFillColor(NAVY); canvas.rect(0, 0, PAGE_W, PAGE_H, fill=1, stroke=0)
-        canvas.setStrokeColor(colors.HexColor("#2C5670")); canvas.setLineWidth(0.5)
-        for y in (PAGE_H-35*mm, PAGE_H-39*mm, 35*mm): canvas.line(17*mm, y, PAGE_W-17*mm, y)
-        canvas.setFillColor(TEAL); canvas.rect(17*mm, PAGE_H-35*mm, 27*mm, 2.3*mm, fill=1, stroke=0)
-        canvas.setFillColor(colors.HexColor("#BED3DE")); canvas.setFont(BODY_FONT, 8)
-        canvas.drawString(17*mm, 24*mm, "PIPE ROBOT  /  EMBEDDED MOTOR CONTROL")
+        canvas.saveState()
+        canvas.setFillColor(colors.white)
+        canvas.rect(0, 0, PAGE_W, PAGE_H, fill=1, stroke=0)
+        canvas.setFillColor(NAVY)
+        canvas.rect(0, PAGE_H-7*mm, PAGE_W, 7*mm, fill=1, stroke=0)
+        canvas.setFillColor(TEAL)
+        canvas.rect(17*mm, PAGE_H-31*mm, 27*mm, 2.2*mm, fill=1, stroke=0)
+        canvas.setStrokeColor(LINE)
+        canvas.setLineWidth(0.7)
+        canvas.line(17*mm, 24*mm, PAGE_W-17*mm, 24*mm)
+        canvas.setFillColor(MUTED)
+        canvas.setFont(BODY_FONT, 8)
+        canvas.drawString(17*mm, 17*mm, "PIPE ROBOT  /  HOST MOTOR CONTROL PROTOCOL")
         canvas.restoreState()
 
     def body_page(self, canvas, doc):
         canvas.saveState()
-        canvas.setStrokeColor(LINE); canvas.setLineWidth(0.6); canvas.line(self.leftMargin, PAGE_H-12*mm, PAGE_W-self.rightMargin, PAGE_H-12*mm)
-        canvas.setFillColor(NAVY); canvas.setFont(BOLD_FONT, 7.2); canvas.drawString(self.leftMargin, PAGE_H-9.3*mm, "上位机电机控制通信协议规范")
-        canvas.setFillColor(MUTED); canvas.setFont(BODY_FONT, 7); canvas.drawRightString(PAGE_W-self.rightMargin, PAGE_H-9.3*mm, "PR-MOTOR-HOST-PROTO-001  |  V1.0")
-        canvas.setStrokeColor(LINE); canvas.line(self.leftMargin, 12*mm, PAGE_W-self.rightMargin, 12*mm)
-        canvas.setFillColor(MUTED); canvas.setFont(BODY_FONT, 7); canvas.drawString(self.leftMargin, 8*mm, "USART1 115200 8N1  |  设计稿，待固件实现与台架联调")
+        canvas.setStrokeColor(LINE)
+        canvas.setLineWidth(0.6)
+        canvas.line(self.leftMargin, PAGE_H-12*mm, PAGE_W-self.rightMargin, PAGE_H-12*mm)
+        canvas.setStrokeColor(NAVY)
+        canvas.setLineWidth(1.5)
+        canvas.line(self.leftMargin, PAGE_H-12*mm, self.leftMargin+19*mm, PAGE_H-12*mm)
+        canvas.setFillColor(NAVY_2)
+        canvas.setFont(BOLD_FONT, 7.2)
+        canvas.drawString(self.leftMargin, PAGE_H-9.3*mm, "上位机电机控制通信协议")
+        canvas.setFillColor(MUTED)
+        canvas.setFont(BODY_FONT, 7)
+        canvas.drawRightString(PAGE_W-self.rightMargin, PAGE_H-9.3*mm, "PR-MOTOR-HOST-PROTO-001  |  V1.0")
+        canvas.setStrokeColor(LINE)
+        canvas.line(self.leftMargin, 12*mm, PAGE_W-self.rightMargin, 12*mm)
+        canvas.setFillColor(MUTED)
+        canvas.setFont(BODY_FONT, 7)
+        canvas.drawString(self.leftMargin, 8*mm, "上位机使用规范  |  USART1 / USB-TTL 115200 8N1")
         canvas.drawRightString(PAGE_W-self.rightMargin, 8*mm, f"第 {canvas.getPageNumber()} 页")
         canvas.restoreState()
 
@@ -199,39 +241,45 @@ def code_box(lines, width):
     text = "\n".join(output)
     p = Preformatted(text, styles["CodeCN"], maxLineLength=84)
     box = Table([[p]], colWidths=[width], hAlign="LEFT")
-    box.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), NAVY), ("BOX", (0,0), (-1,-1), 0.7, NAVY), ("LEFTPADDING", (0,0), (-1,-1), 9), ("RIGHTPADDING", (0,0), (-1,-1), 7), ("TOPPADDING", (0,0), (-1,-1), 7), ("BOTTOMPADDING", (0,0), (-1,-1), 7)]))
+    box.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), CODE_BG), ("BOX", (0,0), (-1,-1), 0.7, CODE_BG), ("LEFTPADDING", (0,0), (-1,-1), 9), ("RIGHTPADDING", (0,0), (-1,-1), 7), ("TOPPADDING", (0,0), (-1,-1), 7), ("BOTTOMPADDING", (0,0), (-1,-1), 7)]))
     return box
 
 
 def callout(lines, width):
     raw = " ".join(line.lstrip("> ").strip() for line in lines)
     escaped = inline_markup(raw)
-    fill, accent = AMBER, colors.HexColor("#D59B25")
-    if any(word in raw for word in ("重要", "安全", "急停", "危险")): fill, accent = RED_PALE, colors.HexColor("#C94E49")
-    if any(word in raw for word in ("提示", "建议")): fill, accent = GREEN_PALE, TEAL
+    fill, accent = PURPLE_PALE, PURPLE
+    if any(word in raw for word in ("重要", "安全", "急停", "危险")): fill, accent = RED_PALE, NAVY
+    if any(word in raw for word in ("提示", "建议")): fill, accent = PALE, TEAL
     p = Paragraph(escaped, styles["CalloutCN"])
     t = Table([[p]], colWidths=[width], hAlign="LEFT")
     t.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), fill), ("LINEBEFORE", (0,0), (0,0), 3, accent), ("LEFTPADDING", (0,0), (-1,-1), 9), ("RIGHTPADDING", (0,0), (-1,-1), 8), ("TOPPADDING", (0,0), (-1,-1), 7), ("BOTTOMPADDING", (0,0), (-1,-1), 7)]))
     return t
+def section_rule(width):
+    rule = Table([[""]], colWidths=[width], rowHeights=[1.15*mm], hAlign="LEFT")
+    rule.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,-1), TEAL), ("BOX", (0,0), (-1,-1), 0, TEAL)]))
+    return rule
+
+
 def build_story(source_text):
     lines = source_text.splitlines()
     width = PAGE_W - 34*mm
     title = "上位机电机控制通信协议规范"
-    story = [Spacer(1, 17*mm), Paragraph(title, styles["TitleCN"]),
-             Paragraph("USART1 / USB-TTL 电机控制链路", styles["CoverSub"]),
-             Paragraph("V1.0  |  2026-09-23  |  协议设计稿", styles["CoverMeta"]),
-             Spacer(1, 13*mm), CoverArt(), Spacer(1, 8*mm),
-             Paragraph("适用对象：PC 上位机开发、MCU 协议实现、嵌入式联调与验收", styles["CoverMeta"]),
-             Spacer(1, 4*mm),
-             Paragraph("关键边界：上位机 USART1 为 115200 8N1；电机侧 USART3 / RS485 为 19200 8N1。", styles["CoverMeta"]),
-             Spacer(1, 3*mm),
-             Paragraph("本版本只定义电机控制与状态查询；当前固件尚未实现本文帧处理器。", styles["CoverMeta"]),
+    story = [Spacer(1, 15*mm), Paragraph("上位机使用规范  /  V1.0", styles["CoverEyebrow"]),
+             Paragraph(title, styles["TitleCN"]),
+             Paragraph("电机控制命令发送与设备响应接收、校验和解析", styles["CoverSub"]),
+             Paragraph("文档编号：PR-MOTOR-HOST-PROTO-001  |  版本 V1.0  |  2026-09-23", styles["CoverMeta"]),
+             Spacer(1, 12*mm), CoverArt(), Spacer(1, 10*mm),
+             Paragraph("适用范围：上位机通过 USB-TTL 控制电机并查询状态；本文仅定义上位机收发与解析规则。", styles["CoverMeta"]),
+             Spacer(1, 5*mm),
+             Paragraph("链路边界：上位机 USART1 为 115200 8N1；设备内部电机侧 USART3 / RS485 为 19200 8N1。", styles["CoverMeta"]),
+             Spacer(1, 5*mm),
+             Paragraph("固件状态：当前工程尚未包含本文所述的 USART1 协议处理器；请先确认所用固件版本。", styles["CoverMeta"]),
              NextPageTemplate("Body"), PageBreak(), Paragraph("目录", styles["TOCTitle"])]
     toc = TableOfContents()
     toc.levelStyles = [ParagraphStyle(name="TocLevel0", fontName=BODY_FONT, fontSize=9, leading=16, leftIndent=0, firstLineIndent=0, textColor=NAVY, spaceBefore=1)]
     toc.dotsMinLevel = 0
     story += [toc, PageBreak()]
-
     start = next((i for i, line in enumerate(lines) if line.startswith("## 1.")), 0)
     i = start
     heading_count = 0
@@ -242,12 +290,13 @@ def build_story(source_text):
         if line == "<!-- pdf:pagebreak -->":
             story.append(PageBreak()); i += 1; continue
         if line.startswith("## "):
-            if heading_count and not line.startswith("## 附录"):
+            if heading_count:
                 story.append(PageBreak())
             raw = line[3:].strip()
             p = Paragraph(inline_markup(raw), styles["H1CN"])
             p.toc_level, p.toc_text = 0, raw
-            story.append(p); heading_count += 1; i += 1; continue
+            story.extend([p, section_rule(width), Spacer(1, 5)])
+            heading_count += 1; i += 1; continue
         if line.startswith("### "):
             raw = line[4:].strip()
             story.append(Paragraph(inline_markup(raw), styles["H2CN"])); i += 1; continue
@@ -255,8 +304,7 @@ def build_story(source_text):
             story.append(Paragraph(inline_markup(line[5:].strip()), styles["H3CN"])); i += 1; continue
         if line.startswith("{{") and line.endswith("}}"):
             token = line.strip()
-            if token == "{{LINK_DIAGRAM}}": story.append(FrameDiagram("link"))
-            elif token == "{{FRAME_DIAGRAM}}": story.append(FrameDiagram("frame"))
+            if token == "{{FRAME_DIAGRAM}}": story.append(FrameDiagram())
             elif token == "{{FRAME_EXAMPLE}}":
                 story.append(Paragraph("状态查询请求按字段拆分示例：", styles["SmallCN"]))
                 story.append(code_box(["A5 5A | 01 | 01 | 0B 10 | 40 | 01 | 00 00 | 15 BF", "帧头 | 版本 | 请求 | 序号LE | 命令 | 轴号 | 长度LE | CRCLE"], width))
