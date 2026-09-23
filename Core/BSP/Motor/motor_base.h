@@ -183,8 +183,16 @@ struct motor_base {
     const struct motor_feedback_ops *feedback_ops;
     const struct motor_config_ops *config_ops;
 
-    /* 这些字段是软件影子状态，不代表设备实时反馈。 */
+    /*
+     * 生命周期状态：is_constructed 表示对象和互斥锁已构造；
+     * driver_init_attempted 表示驱动 init 已被调用，即使它返回失败，
+     * deinit 仍会被调用以回收可能已经部分创建的硬件资源。
+     */
+    bool is_constructed;
+    bool driver_init_attempted;
     bool is_initialized;
+
+    /* 这些字段是软件影子状态，不代表设备实时反馈。 */
     bool commanded_enabled;
     bool motion_requested;
     int last_error;
@@ -193,6 +201,10 @@ struct motor_base {
     SemaphoreHandle_t mutex;
 };
 
+/*
+ * 对象首次构造前必须为零初始化（静态存储或显式 {0}）。
+ * 构造中的对象不能再次构造；必须先 motor_deinit() 成功释放。
+ */
 int motor_base_init(struct motor_base *me, const char *name,
                     const struct motor_ops *ops,
                     const struct motor_motion_ops *motion_ops,
@@ -201,7 +213,9 @@ int motor_base_init(struct motor_base *me, const char *name,
 bool motor_has_capability(const struct motor_base *me,
                           motor_capability_mask_t capability);
 
+/* init 仅允许对已构造对象调用一次；init 失败后先 deinit 再重新构造。 */
 int motor_init(struct motor_base *me);
+/* deinit 可清理尚未启动或 init 曾失败的对象；调用前须停止所有并发访问任务。 */
 int motor_deinit(struct motor_base *me);
 int motor_enable(struct motor_base *me);
 int motor_disable(struct motor_base *me);

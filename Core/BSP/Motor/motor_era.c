@@ -335,6 +335,8 @@ int motor_era_init(struct motor_era *motor, const char *name,
                    const struct motor_modbus_endpoint *endpoint)
 {
     if (motor == NULL || name == NULL || endpoint == NULL || endpoint->bus == NULL) return MOTOR_ERR_INVALID;
+    /* 禁止在活动对象上覆盖共享总线端点或缓存状态。 */
+    if (motor->base.is_constructed || motor->base.mutex != NULL) return MOTOR_ERR_BUSY;
     motor->endpoint = *endpoint;
     motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, &era_ops,

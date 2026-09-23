@@ -23,9 +23,10 @@ static struct motor_stepper s_motor_stepper_1;
 static struct motor_stepper s_motor_stepper_2;
 static struct motor_era s_motor_era;
 static bool s_bus_initialized;
-static bool s_stepper_1_initialized;
-static bool s_stepper_2_initialized;
-static bool s_era_initialized;
+/* 标记对象已构造，而非仅表示驱动已启动；构造后启动失败也必须回滚。 */
+static bool s_stepper_1_constructed;
+static bool s_stepper_2_constructed;
+static bool s_era_constructed;
 
 struct motor_base *g_motor_stepper_1;
 struct motor_base *g_motor_stepper_2;
@@ -58,6 +59,8 @@ static const struct motor_board_config s_era_config = {
     .name = "era-motor", .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_ERA_SLAVE_ID }
 };
 
+static int motors_map_bus_error(int ret);
+
 /* 先撤销发布，再执行清理，确保失败回滚期间上层不会拿到悬空句柄。 */
 static void motors_unpublish(void)
 {
@@ -65,15 +68,48 @@ static void motors_unpublish(void)
     g_motor_stepper_2 = NULL;
     g_motor_era = NULL;
 }
-/* 按已完成初始化的逆序释放设备和共享总线，支持任一步失败回滚。 */
-static void motors_cleanup(void)
+
+/*
+ * 按构造顺序的逆序释放设备和共享总线。某个对象释放失败时保留其标志，
+ * 且绝不释放仍被对象引用的共享总线，后续可在停机后重试清理。
+ */
+static int motors_cleanup(void)
 {
+    int first_error = MOTOR_OK;
+    int ret;
+
     motors_unpublish();
-    if (s_era_initialized) { (void)motor_deinit(&s_motor_era.base); s_era_initialized = false; }
-    if (s_stepper_2_initialized) { (void)motor_deinit(&s_motor_stepper_2.base); s_stepper_2_initialized = false; }
-    if (s_stepper_1_initialized) { (void)motor_deinit(&s_motor_stepper_1.base); s_stepper_1_initialized = false; }
-    if (s_bus_initialized) { (void)modbus_bus_deinit(&s_modbus_bus); s_bus_initialized = false; }
+    if (s_era_constructed) {
+        ret = motor_deinit(&s_motor_era.base);
+        if (ret == MOTOR_OK) s_era_constructed = false;
+        else if (first_error == MOTOR_OK) first_error = ret;
+    }
+    if (s_stepper_2_constructed) {
+        ret = motor_deinit(&s_motor_stepper_2.base);
+        if (ret == MOTOR_OK) s_stepper_2_constructed = false;
+        else if (first_error == MOTOR_OK) first_error = ret;
+    }
+    if (s_stepper_1_constructed) {
+        ret = motor_deinit(&s_motor_stepper_1.base);
+        if (ret == MOTOR_OK) s_stepper_1_constructed = false;
+        else if (first_error == MOTOR_OK) first_error = ret;
+    }
+
+    if (s_bus_initialized && !s_era_constructed &&
+        !s_stepper_2_constructed && !s_stepper_1_constructed) {
+        ret = modbus_bus_deinit(&s_modbus_bus);
+        if (ret == MODBUS_BUS_OK) s_bus_initialized = false;
+        else if (first_error == MOTOR_OK) first_error = motors_map_bus_error(ret);
+    }
+    return first_error;
 }
+
+static int motors_rollback(int original_error)
+{
+    int cleanup_error = motors_cleanup();
+    return cleanup_error != MOTOR_OK ? cleanup_error : original_error;
+}
+
 /* Board 层把总线错误转换为对外统一的电机错误码。 */
 static int motors_map_bus_error(int ret)
 {
@@ -87,8 +123,23 @@ static int motors_map_bus_error(int ret)
 int motors_board_init(void)
 {
     int ret;
-    if (g_motor_stepper_1 != NULL || g_motor_stepper_2 != NULL || g_motor_era != NULL) return MOTOR_OK;
-    motors_unpublish();
+    bool any_published = g_motor_stepper_1 != NULL ||
+                         g_motor_stepper_2 != NULL || g_motor_era != NULL;
+    bool fully_published = g_motor_stepper_1 == &s_motor_stepper_1.base &&
+                           g_motor_stepper_2 == &s_motor_stepper_2.base &&
+                           g_motor_era == &s_motor_era.base &&
+                           s_bus_initialized && s_stepper_1_constructed &&
+                           s_stepper_2_constructed && s_era_constructed;
+
+    if (fully_published) {
+        return MOTOR_OK;
+    }
+    /* 不覆盖仍存活的内部对象，也不把半发布状态伪装成一次新初始化。 */
+    if (any_published || s_bus_initialized || s_stepper_1_constructed ||
+        s_stepper_2_constructed || s_era_constructed) {
+        return MOTOR_ERR_BUSY;
+    }
+
     /*
      * Board 层统一拥有 RS485/Modbus 初始化权，避免 FreeRTOS 和 Board
      * 分别初始化同一个 UART。BSP 会真实校验并配置 USART3 的 19200 8N1。
@@ -97,48 +148,54 @@ int motors_board_init(void)
                          BSP_RS485_MODBUS_DATA_BITS,
                          BSP_RS485_MODBUS_STOP_BITS);
     if (ret != BSP_RS485_OK) {
-        motors_cleanup();
-        return (ret == BSP_RS485_ERR_INVALID) ? MOTOR_ERR_INVALID : MOTOR_ERR_IO;
+        ret = (ret == BSP_RS485_ERR_INVALID) ? MOTOR_ERR_INVALID : MOTOR_ERR_IO;
+        return motors_rollback(ret);
     }
 
     /* 三个从站共用 UART3/RS485；所有设备必须使用同一波特率和帧格式。 */
     ret = modbus_bus_init(&s_modbus_bus, BSP_RS485_DEVICE_NAME,
                           (int)BSP_RS485_MODBUS_BAUD, BSP_RS485_MODBUS_PARITY,
                           BSP_RS485_MODBUS_DATA_BITS, BSP_RS485_MODBUS_STOP_BITS);
-    if (ret != MODBUS_BUS_OK) { motors_cleanup(); return motors_map_bus_error(ret); }
+    if (ret != MODBUS_BUS_OK) {
+        return motors_rollback(motors_map_bus_error(ret));
+    }
     s_bus_initialized = true;
 
     ret = motor_stepper_init(&s_motor_stepper_1, s_stepper_1_config.name,
                              &s_stepper_1_config.endpoint,
                              &s_stepper_1_config.stepper_config);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
+    if (ret != MOTOR_OK) return motors_rollback(ret);
+    s_stepper_1_constructed = true;
     ret = motor_init(&s_motor_stepper_1.base);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
-    s_stepper_1_initialized = true;
+    if (ret != MOTOR_OK) return motors_rollback(ret);
 
     ret = motor_stepper_init(&s_motor_stepper_2, s_stepper_2_config.name,
                              &s_stepper_2_config.endpoint,
                              &s_stepper_2_config.stepper_config);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
+    if (ret != MOTOR_OK) return motors_rollback(ret);
+    s_stepper_2_constructed = true;
     ret = motor_init(&s_motor_stepper_2.base);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
-    s_stepper_2_initialized = true;
+    if (ret != MOTOR_OK) return motors_rollback(ret);
 
     ret = motor_era_init(&s_motor_era, s_era_config.name,
                          &s_era_config.endpoint);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
+    if (ret != MOTOR_OK) return motors_rollback(ret);
+    s_era_constructed = true;
     ret = motor_init(&s_motor_era.base);
-    if (ret != MOTOR_OK) { motors_cleanup(); return ret; }
-    s_era_initialized = true;
+    if (ret != MOTOR_OK) return motors_rollback(ret);
+
     /* 只有三个设备和共享总线都成功后才发布基类句柄。 */
     g_motor_stepper_1 = &s_motor_stepper_1.base;
     g_motor_stepper_2 = &s_motor_stepper_2.base;
     g_motor_era = &s_motor_era.base;
     return MOTOR_OK;
 }
-/* 对外提供幂等的板级释放入口。 */
+
+/*
+ * 对外提供幂等的板级释放入口。调用前必须停止所有访问这些电机或总线的任务；
+ * 若对象锁或驱动清理失败，资源标记会保留，调用者可在安全时重试。
+ */
 int motors_board_deinit(void)
 {
-    motors_cleanup();
-    return MOTOR_OK;
+    return motors_cleanup();
 }

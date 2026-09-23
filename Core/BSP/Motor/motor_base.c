@@ -96,8 +96,11 @@ static int motor_validate_callback_contract(
  */
 static int motor_check(struct motor_base *me)
 {
-    if (me == NULL || me->ops == NULL || me->mutex == NULL) {
+    if (me == NULL) {
         return MOTOR_ERR_INVALID;
+    }
+    if (!me->is_constructed || me->ops == NULL || me->mutex == NULL) {
+        return MOTOR_ERR_NOT_INITIALIZED;
     }
     return me->is_initialized ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
 }
@@ -140,6 +143,10 @@ int motor_base_init(struct motor_base *me, const char *name,
     if (me == NULL || name == NULL || ops == NULL) {
         return MOTOR_ERR_INVALID;
     }
+    /* 禁止在活动对象上覆盖 ops、缓存状态或 mutex，避免资源泄漏。 */
+    if (me->is_constructed || me->mutex != NULL) {
+        return MOTOR_ERR_BUSY;
+    }
 
     ret = motor_validate_callback_contract(ops, motion_ops, feedback_ops,
                                            config_ops);
@@ -159,12 +166,10 @@ int motor_base_init(struct motor_base *me, const char *name,
         capabilities |= config_ops->capability_mask;
     }
 
-    /* 重新构造静态对象时复用已有 mutex；首次构造时创建 mutex。 */
+    /* 零初始化契约和上方重复构造检查保证这里一定是首次创建锁。 */
+    me->mutex = xSemaphoreCreateMutex();
     if (me->mutex == NULL) {
-        me->mutex = xSemaphoreCreateMutex();
-        if (me->mutex == NULL) {
-            return MOTOR_ERR_IO;
-        }
+        return MOTOR_ERR_IO;
     }
 
     me->name = name;
@@ -173,6 +178,8 @@ int motor_base_init(struct motor_base *me, const char *name,
     me->motion_ops = motion_ops;
     me->feedback_ops = feedback_ops;
     me->config_ops = config_ops;
+    me->is_constructed = true;
+    me->driver_init_attempted = false;
     me->is_initialized = false;
     me->commanded_enabled = false;
     me->motion_requested = false;
@@ -189,22 +196,36 @@ bool motor_has_capability(const struct motor_base *me,
     return (me->capabilities & capability) == capability;
 }
 
-/* 子类初始化成功后才置位 is_initialized，失败时保持未初始化状态。 */
+/*
+ * 驱动 init 失败也视为一次已尝试的启动：必须先 deinit 回滚，不能在
+ * 状态不明时对同一对象直接重试 init。motor_deinit 成功后才允许重新构造。
+ */
 int motor_init(struct motor_base *me)
 {
     int ret;
     bool locked = false;
 
-    if (me == NULL || me->ops == NULL || me->mutex == NULL) {
-        return motor_store_result(me, MOTOR_ERR_INVALID);
+    if (me == NULL || !me->is_constructed || me->ops == NULL ||
+        me->mutex == NULL) {
+        return motor_store_result(me, MOTOR_ERR_NOT_INITIALIZED);
     }
 
     ret = motor_lock(me);
     if (ret == MOTOR_OK) {
         locked = true;
-        ret = me->ops->init != NULL ? me->ops->init(me) : MOTOR_ERR_INVALID;
-        if (ret == MOTOR_OK) {
-            me->is_initialized = true;
+        /* 在锁内复查，防止两个任务同时通过启动前检查。 */
+        if (!me->is_constructed) {
+            ret = MOTOR_ERR_NOT_INITIALIZED;
+        } else if (me->is_initialized || me->driver_init_attempted) {
+            ret = MOTOR_ERR_BUSY;
+        } else if (me->ops->init == NULL) {
+            ret = MOTOR_ERR_INVALID;
+        } else {
+            me->driver_init_attempted = true;
+            ret = me->ops->init(me);
+            if (ret == MOTOR_OK) {
+                me->is_initialized = true;
+            }
         }
     }
 
@@ -214,21 +235,45 @@ int motor_init(struct motor_base *me)
     return motor_store_result(me, ret);
 }
 
+/*
+ * deinit 允许处理三种情况：已正常启动、init 曾失败但可能留下部分资源、
+ * 以及仅完成对象构造。对象销毁必须在所有访问任务停止后进行。
+ */
 int motor_deinit(struct motor_base *me)
 {
-    int ret = motor_check(me);
+    int ret;
     bool locked = false;
+    SemaphoreHandle_t mutex_to_delete = NULL;
 
-    if (ret == MOTOR_OK) {
-        ret = motor_lock(me);
-        locked = ret == MOTOR_OK;
+    if (me == NULL) {
+        return MOTOR_ERR_INVALID;
     }
+    if (!me->is_constructed || me->mutex == NULL || me->ops == NULL) {
+        return motor_store_result(me, MOTOR_ERR_NOT_INITIALIZED);
+    }
+
+    ret = motor_lock(me);
     if (ret == MOTOR_OK) {
-        ret = me->ops->deinit != NULL ? me->ops->deinit(me) : MOTOR_OK;
+        locked = true;
+        if (!me->is_constructed) {
+            ret = MOTOR_ERR_NOT_INITIALIZED;
+        } else if (me->driver_init_attempted && me->ops->deinit != NULL) {
+            ret = me->ops->deinit(me);
+        }
+
         if (ret == MOTOR_OK) {
             me->is_initialized = false;
+            me->driver_init_attempted = false;
             me->commanded_enabled = false;
             me->motion_requested = false;
+            me->name = NULL;
+            me->capabilities = 0U;
+            me->ops = NULL;
+            me->motion_ops = NULL;
+            me->feedback_ops = NULL;
+            me->config_ops = NULL;
+            me->is_constructed = false;
+            mutex_to_delete = me->mutex;
         }
     }
 
@@ -236,10 +281,10 @@ int motor_deinit(struct motor_base *me)
         motor_unlock(me);
     }
 
-    /* 释放后由具体对象重新构造并再次创建 mutex，支持完整生命周期重启。 */
-    if (ret == MOTOR_OK && me != NULL && me->mutex != NULL) {
-        vSemaphoreDelete(me->mutex);
+    /* 先释放锁，再销毁其句柄；生命周期约定禁止此时仍有其他使用者。 */
+    if (ret == MOTOR_OK && mutex_to_delete != NULL) {
         me->mutex = NULL;
+        vSemaphoreDelete(mutex_to_delete);
     }
     return motor_store_result(me, ret);
 }

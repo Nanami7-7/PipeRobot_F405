@@ -3112,6 +3112,10 @@ int motor_stepper_init(struct motor_stepper *motor,
         endpoint->bus == NULL || config == NULL) {
         return MOTOR_ERR_INVALID;
     }
+    /* 不得在活动对象上先改写端点、配置或扩展句柄。 */
+    if (motor->base.is_constructed || motor->base.mutex != NULL) {
+        return MOTOR_ERR_BUSY;
+    }
     if (config->hardware_type != MOTOR_STEPPER_OPEN_LOOP &&
         config->hardware_type != MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP &&
         config->hardware_type != MOTOR_STEPPER_ABSOLUTE_CLOSED_LOOP) {

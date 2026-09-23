@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.16)
+project(pipe_robot_host_tests C)
+
+enable_testing()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+
+set(REPO_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
+set(HOST_STUBS "${CMAKE_CURRENT_LIST_DIR}/stubs")
+
+add_executable(test_motor_lifecycle
+    test_motor_lifecycle.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c")
+target_include_directories(test_motor_lifecycle BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${REPO_ROOT}/Core/BSP/Motor")
+add_test(NAME motor_lifecycle COMMAND test_motor_lifecycle)
+
+add_executable(test_board_rollback
+    test_board_rollback.c
+    board_test_doubles.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/Board/motors.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c")
+target_include_directories(test_board_rollback BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/Board"
+    "${REPO_ROOT}/Core/BSP/Motor"
+    "${REPO_ROOT}/Core/BSP/Modbus"
+    "${REPO_ROOT}/Core/BSP/RS485")
+add_test(NAME board_rollback COMMAND test_board_rollback)
