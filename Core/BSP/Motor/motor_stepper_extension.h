@@ -4,7 +4,7 @@
  *
  * 公共业务只依赖 motor_base；需要访问 PMC006B6 的专属寄存器时，先通过
  * motor_stepper_get_extension() 获取受检句柄。每个函数仍以 motor_base
- * 作为对象句柄，驱动内部负责检查型号、硬件类型、feature_mask 和对象锁。
+ * 作为对象句柄，驱动内部负责检查设备型号、控制方式、反馈类型、feature_mask 和对象锁。
  */
 #ifndef MOTOR_STEPPER_EXTENSION_H
 #define MOTOR_STEPPER_EXTENSION_H

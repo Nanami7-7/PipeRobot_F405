@@ -172,7 +172,7 @@ function Get-SourceText {
     if (-not (Test-Path -LiteralPath $path)) {
         throw "源文件不存在：$RelativePath"
     }
-    return Get-Content -LiteralPath $path -Raw
+    return [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8)
 }
 
 function Get-CFunctionBody {
@@ -351,23 +351,40 @@ $absoluteWriteIndex = $absoluteBody.IndexOf('stepper_write_s32')
 Assert-True ($zeroCheckIndex -ge 0 -and $modeReadIndex -gt $zeroCheckIndex -and
              $absoluteWriteIndex -gt $zeroCheckIndex) `
     '绝对位置为零在读取模式或发送 Modbus 请求前被拒绝'
-Assert-True ($stepperHeader -match 'MOTOR_STEPPER_OPEN_LOOP' -and
-             $stepperHeader -match 'MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP') `
-    '步进对象配置显式区分开环与增量闭环硬件类型'
-Assert-True ($boardSource -match '(?s)s_stepper_1_config.*?MOTOR_STEPPER_OPEN_LOOP') `
-    'Board 将 stepper-1 配置为开环'
-Assert-True ($boardSource -match '(?s)s_stepper_2_config.*?MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP') `
-    'Board 将 stepper-2 配置为增量式闭环'
+Assert-True ($stepperHeader -match 'MOTOR_STEPPER_CONTROL_OPEN_LOOP' -and
+             $stepperHeader -match 'MOTOR_STEPPER_CONTROL_CLOSED_LOOP' -and
+             $stepperHeader -match 'MOTOR_STEPPER_FEEDBACK_NONE' -and
+             $stepperHeader -match 'MOTOR_STEPPER_FEEDBACK_INCREMENTAL' -and
+             $stepperHeader -match 'MOTOR_STEPPER_FEEDBACK_ABSOLUTE_SINGLE_TURN' -and
+             $stepperHeader -match 'MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN' -and
+             $stepperHeader -match 'enum motor_stepper_control_mode control_mode' -and
+             $stepperHeader -match 'enum motor_stepper_feedback_type feedback_type') `
+    '步进配置将控制方式与四种反馈类型分别建模'
+Assert-True ($boardSource -match '(?s)s_stepper_1_config.*?MOTOR_STEPPER_CONTROL_OPEN_LOOP.*?MOTOR_STEPPER_FEEDBACK_NONE') `
+    'Board 将 stepper-1 配置为开环且无反馈'
+Assert-True ($boardSource -match '(?s)s_stepper_2_config.*?MOTOR_STEPPER_CONTROL_CLOSED_LOOP.*?待实机确认.*?MOTOR_STEPPER_FEEDBACK_INCREMENTAL') `
+    'Board 将 stepper-2 暂按增量闭环配置并标注待实机确认'
 $openLoopOps = [regex]::Match(
     $stepperSource,
     '(?s)stepper_feedback_open_loop_ops\s*=\s*\{(.*?)\};'
 )
+$closedLoopOps = [regex]::Match(
+    $stepperSource,
+    '(?s)stepper_feedback_closed_loop_ops\s*=\s*\{(.*?)\};'
+)
 Assert-True ($openLoopOps.Success -and
              $openLoopOps.Groups[1].Value -match '\.get_encoder_position\s*=\s*NULL' -and
              $openLoopOps.Groups[1].Value -match '\.get_velocity\s*=\s*NULL') `
-    '开环 profile 不暴露闭环编码器位置和实时速度读取回调'
-Assert-True ($stepperSource -match '(?s)config->hardware_type\s*==\s*MOTOR_STEPPER_OPEN_LOOP\s*\?.*?stepper_feedback_open_loop_ops') `
-    '初始化按硬件类型选择反馈回调表'
+    '开环控制 profile 不暴露编码器位置和闭环实时速度回调'
+Assert-True ($closedLoopOps.Success -and
+             $closedLoopOps.Groups[1].Value -match '\.get_encoder_position\s*=\s*stepper_get_encoder_position' -and
+             $closedLoopOps.Groups[1].Value -match '\.get_velocity\s*=\s*stepper_get_velocity') `
+    '闭环控制 profile 声明编码器位置和实时速度回调'
+$stepperInitBody = Get-CFunctionBody $stepperSource 'motor_stepper_init'
+Assert-True ($stepperInitBody -match 'config->control_mode\s*==\s*MOTOR_STEPPER_CONTROL_CLOSED_LOOP' -and
+             $stepperInitBody -match '&stepper_feedback_closed_loop_ops' -and
+             $stepperInitBody -match '&stepper_feedback_open_loop_ops') `
+    '初始化按控制方式选反馈回调，不按绝对位置命令推断反馈器类型'
 Assert-True ($stepperExtensionHeader -match 'struct motor_stepper_(?:system|basic|safety|gpio|closed_loop|profile|analog|sync|limit|home|offline)_ops') `
     'PMC006B6 专属功能以分组扩展接口承载'
 

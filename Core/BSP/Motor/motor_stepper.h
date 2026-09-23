@@ -2,7 +2,7 @@
  * @file    motor_stepper.h
  * @brief   PMC006B6 步进电机驱动对象声明。
  *
- * 驱动保存共享 Modbus 总线、设备硬件类型和少量已确认的缓存值。
+ * 驱动保存共享 Modbus 总线、控制方式、反馈类型和少量已确认的缓存值。
  * 寄存器映射及通信细节隐藏在 motor_stepper.c 中，业务层不应直接访问寄存器。
  */
 #ifndef MOTOR_STEPPER_H
@@ -18,11 +18,18 @@
 extern "C" {
 #endif
 
-/* PMC006B6 的硬件反馈类型。Board 层必须为每个实例明确配置。 */
-enum motor_stepper_hardware_type {
-    MOTOR_STEPPER_OPEN_LOOP = 0,
-    MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP,
-    MOTOR_STEPPER_ABSOLUTE_CLOSED_LOOP
+/* 电机的控制方式：开环控制不会使用反馈量参与位置闭环调节。 */
+enum motor_stepper_control_mode {
+    MOTOR_STEPPER_CONTROL_OPEN_LOOP = 0,
+    MOTOR_STEPPER_CONTROL_CLOSED_LOOP
+};
+
+/* 编码器/位置反馈类型；不能由绝对位置运动命令推断。 */
+enum motor_stepper_feedback_type {
+    MOTOR_STEPPER_FEEDBACK_NONE = 0,
+    MOTOR_STEPPER_FEEDBACK_INCREMENTAL,
+    MOTOR_STEPPER_FEEDBACK_ABSOLUTE_SINGLE_TURN,
+    MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN
 };
 
 /* 手册定义的工作模式，值直接对应 0x6007。 */
@@ -58,9 +65,14 @@ typedef uint32_t motor_stepper_feature_mask_t;
      MOTOR_STEPPER_FEATURE_LIMIT | MOTOR_STEPPER_FEATURE_HOME | \
      MOTOR_STEPPER_FEATURE_OFFLINE)
 
-/* 每个 PMC006B6 实例的硬件和扩展配置。 */
+/*
+ * 每个 PMC006B6 实例的控制方式、反馈类型和扩展配置。
+ * control_mode 描述驱动控制策略；feedback_type 描述实物反馈器类型，二者不能互相推断。
+ * 开环模式即使配置了反馈器类型，也不会公开编码器位置或闭环实时速度接口。
+ */
 struct motor_stepper_config {
-    enum motor_stepper_hardware_type hardware_type;
+    enum motor_stepper_control_mode control_mode;
+    enum motor_stepper_feedback_type feedback_type;
     motor_stepper_feature_mask_t feature_mask;
 };
 

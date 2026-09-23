@@ -486,7 +486,7 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     mode = raw_mode;
 
     /* 开环设备不能读取闭环专属实时速度寄存器。 */
-    if (self->config.hardware_type != MOTOR_STEPPER_OPEN_LOOP) {
+    if (self->config.control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP) {
         ret = stepper_read_s32(self, &s_pmc_realtime_speed, &velocity);
         if (ret != MOTOR_OK) return ret;
     }
@@ -500,7 +500,7 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     next.valid_fields = MOTOR_STATUS_VALID_ALARM | MOTOR_STATUS_VALID_POSITION;
     next.alarm_code = alarm;
     next.position = position;
-    if (self->config.hardware_type != MOTOR_STEPPER_OPEN_LOOP) {
+    if (self->config.control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP) {
         next.valid_fields |= MOTOR_STATUS_VALID_VELOCITY;
         next.velocity = velocity;
     }
@@ -532,7 +532,7 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     self->cached_mode = mode;
     self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE | MOTOR_CACHE_VALID_POSITION;
     self->cached_position = position;
-    if (self->config.hardware_type != MOTOR_STEPPER_OPEN_LOOP) {
+    if (self->config.control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP) {
         self->cached_velocity = velocity;
         self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
     }
@@ -605,7 +605,7 @@ static int stepper_get_velocity(struct motor_base *me, int32_t *velocity)
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     int ret;
 
-    if (self->config.hardware_type == MOTOR_STEPPER_OPEN_LOOP) {
+    if (self->config.control_mode == MOTOR_STEPPER_CONTROL_OPEN_LOOP) {
         return MOTOR_ERR_NOT_IMPLEMENTED;
     }
     ret = stepper_read_s32(self, &s_pmc_realtime_speed, velocity);
@@ -675,7 +675,7 @@ static int stepper_get_encoder_position(struct motor_base *me, int64_t *position
     int32_t value;
     int ret;
 
-    if (self->config.hardware_type == MOTOR_STEPPER_OPEN_LOOP) {
+    if (self->config.feedback_type == MOTOR_STEPPER_FEEDBACK_NONE) {
         return MOTOR_ERR_NOT_IMPLEMENTED;
     }
     ret = stepper_read_s32(self, &s_pmc_encoder_position, &value);
@@ -840,13 +840,13 @@ static int stepper_extension_error(struct motor_base *base, int ret)
 
 static int stepper_require_open_loop(const struct motor_stepper *self)
 {
-    return self->config.hardware_type == MOTOR_STEPPER_OPEN_LOOP ?
+    return self->config.control_mode == MOTOR_STEPPER_CONTROL_OPEN_LOOP ?
            MOTOR_OK : MOTOR_ERR_NOT_IMPLEMENTED;
 }
 
 static int stepper_require_closed_loop(const struct motor_stepper *self)
 {
-    return self->config.hardware_type != MOTOR_STEPPER_OPEN_LOOP ?
+    return self->config.control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP ?
            MOTOR_OK : MOTOR_ERR_NOT_IMPLEMENTED;
 }
 
@@ -1702,17 +1702,23 @@ static int stepper_check_encoder_resolution(const struct motor_stepper *self,
     };
     size_t i;
 
-    if (self->config.hardware_type == MOTOR_STEPPER_ABSOLUTE_CLOSED_LOOP) {
-        /* 手册规定绝对式闭环的编码器分辨率固定为 14。 */
+    switch (self->config.feedback_type) {
+    case MOTOR_STEPPER_FEEDBACK_NONE:
+        return MOTOR_ERR_NOT_IMPLEMENTED;
+    case MOTOR_STEPPER_FEEDBACK_ABSOLUTE_SINGLE_TURN:
+    case MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN:
+        /* 手册给出的绝对式反馈分辨率为 14；不同掉电语义不由此推断。 */
         return value == 14U ? MOTOR_OK : MOTOR_ERR_RANGE;
-    }
-    for (i = 0U; i < sizeof(incremental_values) / sizeof(incremental_values[0]);
-         ++i) {
-        if (value == incremental_values[i]) {
-            return MOTOR_OK;
+    case MOTOR_STEPPER_FEEDBACK_INCREMENTAL:
+        for (i = 0U; i < sizeof(incremental_values) / sizeof(incremental_values[0]); ++i) {
+            if (value == incremental_values[i]) {
+                return MOTOR_OK;
+            }
         }
+        return MOTOR_ERR_RANGE;
+    default:
+        return MOTOR_ERR_INVALID;
     }
-    return MOTOR_ERR_RANGE;
 }
 
 static int stepper_closed_loop_read_u16(struct motor_base *base,
@@ -3117,26 +3123,34 @@ int motor_stepper_init(struct motor_stepper *motor,
     if (motor->base.is_constructed || motor->base.mutex != NULL) {
         return MOTOR_ERR_BUSY;
     }
-    if (config->hardware_type != MOTOR_STEPPER_OPEN_LOOP &&
-        config->hardware_type != MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP &&
-        config->hardware_type != MOTOR_STEPPER_ABSOLUTE_CLOSED_LOOP) {
+    if (config->control_mode != MOTOR_STEPPER_CONTROL_OPEN_LOOP &&
+        config->control_mode != MOTOR_STEPPER_CONTROL_CLOSED_LOOP) {
+        return MOTOR_ERR_INVALID;
+    }
+    if (config->feedback_type < MOTOR_STEPPER_FEEDBACK_NONE ||
+        config->feedback_type > MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN) {
         return MOTOR_ERR_INVALID;
     }
     if ((config->feature_mask & ~MOTOR_STEPPER_FEATURE_ALL) != 0U) {
         return MOTOR_ERR_INVALID;
     }
-    if (config->hardware_type == MOTOR_STEPPER_OPEN_LOOP &&
+    if (config->control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP &&
+        config->feedback_type == MOTOR_STEPPER_FEEDBACK_NONE) {
+        return MOTOR_ERR_INVALID;
+    }
+    if (config->control_mode == MOTOR_STEPPER_CONTROL_OPEN_LOOP &&
         (config->feature_mask & MOTOR_STEPPER_FEATURE_CLOSED_LOOP) != 0U) {
         return MOTOR_ERR_INVALID;
     }
-    if (config->hardware_type != MOTOR_STEPPER_OPEN_LOOP &&
+    if (config->control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP &&
         (config->feature_mask & MOTOR_STEPPER_FEATURE_CLOSED_LOOP) == 0U) {
         return MOTOR_ERR_INVALID;
     }
 
-    feedback_ops = config->hardware_type == MOTOR_STEPPER_OPEN_LOOP ?
-                   &stepper_feedback_open_loop_ops :
-                   &stepper_feedback_closed_loop_ops;
+    /* 开环控制不公开闭环反馈；闭环反馈类型由 Board 显式配置。 */
+    feedback_ops = config->control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP ?
+                   &stepper_feedback_closed_loop_ops :
+                   &stepper_feedback_open_loop_ops;
 
     motor->endpoint = *endpoint;
     motor->config = *config;

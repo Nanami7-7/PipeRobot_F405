@@ -44,3 +44,16 @@ target_include_directories(test_modbus_bus BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Modbus"
     "${REPO_ROOT}/Core/BSP/RS485")
 add_test(NAME modbus_bus COMMAND test_modbus_bus)
+
+add_executable(test_motor_stepper_profile
+    test_motor_stepper_profile.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_stepper.c")
+target_include_directories(test_motor_stepper_profile BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/BSP/Motor"
+    "${REPO_ROOT}/Core/BSP/Modbus"
+    "${REPO_ROOT}/Core/Common")
+add_test(NAME motor_stepper_profile COMMAND test_motor_stepper_profile)

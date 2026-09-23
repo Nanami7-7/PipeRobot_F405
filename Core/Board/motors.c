@@ -43,7 +43,8 @@ static const struct motor_board_config s_stepper_1_config = {
     .name = "stepper-1",
     .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_1_SLAVE_ID },
     .stepper_config = {
-        .hardware_type = MOTOR_STEPPER_OPEN_LOOP,
+        .control_mode = MOTOR_STEPPER_CONTROL_OPEN_LOOP,
+        .feedback_type = MOTOR_STEPPER_FEEDBACK_NONE,
         .feature_mask = MOTOR_STEPPER_COMMON_FEATURES
     }
 };
@@ -51,7 +52,9 @@ static const struct motor_board_config s_stepper_2_config = {
     .name = "stepper-2",
     .endpoint = { .bus = &s_modbus_bus, .slave_id = MOTOR_STEPPER_2_SLAVE_ID },
     .stepper_config = {
-        .hardware_type = MOTOR_STEPPER_INCREMENTAL_CLOSED_LOOP,
+        .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
+        /* 暂按现有资料配置为增量式反馈，待实机确认；不是自动识别结果。 */
+        .feedback_type = MOTOR_STEPPER_FEEDBACK_INCREMENTAL,
         .feature_mask = MOTOR_STEPPER_COMMON_FEATURES | MOTOR_STEPPER_FEATURE_CLOSED_LOOP
     }
 };
