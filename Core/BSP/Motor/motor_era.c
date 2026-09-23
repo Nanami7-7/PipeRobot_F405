@@ -43,6 +43,7 @@ static int era_map_bus_error(int ret)
 {
     if (ret == MODBUS_BUS_OK) return MOTOR_OK;
     if (ret == MODBUS_BUS_ERR_TIMEOUT) return MOTOR_ERR_TIMEOUT;
+    if (ret == MODBUS_BUS_ERR_BUSY) return MOTOR_ERR_BUSY;
     if (ret == MODBUS_BUS_ERR_INVALID) return MOTOR_ERR_INVALID;
     if (ret == MODBUS_BUS_ERR_PROTOCOL) return MOTOR_ERR_PROTOCOL;
     if (ret == MODBUS_BUS_ERR_DEVICE) return MOTOR_ERR_DEVICE;

@@ -31,3 +31,16 @@ target_include_directories(test_board_rollback BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Modbus"
     "${REPO_ROOT}/Core/BSP/RS485")
 add_test(NAME board_rollback COMMAND test_board_rollback)
+
+
+add_executable(test_modbus_bus
+    test_modbus_bus.c
+    fake_modbus.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Modbus/modbus_bus.c")
+target_include_directories(test_modbus_bus BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/BSP/Modbus"
+    "${REPO_ROOT}/Core/BSP/RS485")
+add_test(NAME modbus_bus COMMAND test_modbus_bus)

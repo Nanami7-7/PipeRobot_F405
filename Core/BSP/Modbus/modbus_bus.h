@@ -27,7 +27,11 @@ enum modbus_bus_result {
     MODBUS_BUS_ERR_TIMEOUT = -3,
     MODBUS_BUS_ERR_PROTOCOL = -4,
     MODBUS_BUS_ERR_DEVICE = -5,
+    MODBUS_BUS_ERR_BUSY = -6,
 };
+
+/* 总线事务最多等待 1000 ms 获取共享 UART/RS485 事务锁。 */
+#define MODBUS_BUS_LOCK_TIMEOUT_MS 1000U
 
 /*
  * request_data 只包含功能码之后的数据，不包含从站地址、功能码和 CRC。
@@ -56,6 +60,10 @@ struct modbus_bus {
     bool initialized;              /* 总线对象和互斥锁是否均已初始化。 */
 };
 
+/*
+ * bus 首次使用前必须为零初始化。活动对象重复 init 返回 BUSY，不能覆盖资源。
+ * deinit 仅可在所有使用总线的任务停止、且没有在途事务时调用。
+ */
 int modbus_bus_init(struct modbus_bus *bus, const char *device, int baudrate,
                     char parity, int data_bits, int stop_bits);
 int modbus_bus_deinit(struct modbus_bus *bus);

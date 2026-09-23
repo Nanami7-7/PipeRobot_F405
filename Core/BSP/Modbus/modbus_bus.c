@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "errno.h"
+#include "task.h"
 
 #include "bsp_rs485_conf.h"
 
@@ -54,14 +55,24 @@ static bool modbus_bus_valid_function(uint8_t function_code)
 /* 锁的粒度覆盖完整事务，不能只锁发送或只锁接收。 */
 static int modbus_bus_lock(struct modbus_bus *bus)
 {
+    TickType_t wait_ticks = 0U;
+
     if (bus == NULL || bus->ctx == NULL || bus->mutex == NULL ||
         !bus->initialized) {
         return MODBUS_BUS_ERR_INVALID;
     }
 
-    return xSemaphoreTake(bus->mutex, portMAX_DELAY) == pdTRUE
+    /* 调度器运行后最多等待 1000 ms；调度器启动前只尝试立即获取。 */
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+        wait_ticks = pdMS_TO_TICKS(MODBUS_BUS_LOCK_TIMEOUT_MS);
+        if (wait_ticks == 0U) {
+            wait_ticks = 1U;
+        }
+    }
+
+    return xSemaphoreTake(bus->mutex, wait_ticks) == pdTRUE
                ? MODBUS_BUS_OK
-               : MODBUS_BUS_ERR_IO;
+               : MODBUS_BUS_ERR_TIMEOUT;
 }
 
 static void modbus_bus_unlock(struct modbus_bus *bus)
@@ -88,6 +99,10 @@ int modbus_bus_init(struct modbus_bus *bus,
     if (bus == NULL || device == NULL || baudrate <= 0 ||
         data_bits <= 0 || stop_bits <= 0) {
         return MODBUS_BUS_ERR_INVALID;
+    }
+    /* 只允许构造空对象，禁止 memset 覆盖仍活动的上下文或互斥锁。 */
+    if (bus->ctx != NULL || bus->mutex != NULL || bus->initialized) {
+        return MODBUS_BUS_ERR_BUSY;
     }
 
     (void)memset(bus, 0, sizeof(*bus));
@@ -138,7 +153,10 @@ int modbus_bus_init(struct modbus_bus *bus,
     return MODBUS_BUS_OK;
 }
 
-/* 释放连接、libmodbus 上下文和互斥锁，并清空总线状态。 */
+/*
+ * 释放连接、libmodbus 上下文和互斥锁，并清空总线状态。
+ * 调用者必须先停止所有总线访问任务并确保没有在途事务。
+ */
 int modbus_bus_deinit(struct modbus_bus *bus)
 {
     if (bus == NULL) {
