@@ -94,10 +94,30 @@ static int era_disable(struct motor_base *me)
 {
     return era_write(container_of(me, struct motor_era, base), ERA_REG_ENABLE, 0U);
 }
+
+/* 只有目标速度寄存器写入成功，才更新目标速度影子缓存。 */
+static int era_write_target_velocity(struct motor_era *self, int32_t velocity)
+{
+    int ret = era_write(self, ERA_REG_TARGET_SPEED, (uint16_t)velocity);
+
+    if (ret == MOTOR_OK) {
+        self->cached_target_velocity = velocity;
+        self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_TARGET_VELOCITY;
+    }
+    return ret;
+}
+
 /*
- * YZ-AIM 手册没有确认一个独立的通用停止/快速停止寄存器。
- * 不能把写入目标速度 0 伪装成安全停止，因此不提供公共 stop 回调。
+ * 时代电机没有已确认的独立软件停止寄存器。本项目将写目标速度 0
+ * 作为轴 3 的尽力而为普通停止语义；它不是硬件急停，也不等价于
+ * motor_quick_stop()。只有写寄存器成功后，公共层才会清除运动请求状态。
  */
+static int era_stop(struct motor_base *me)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+
+    return era_write_target_velocity(self, 0);
+}
 static int era_status(struct motor_base *me, struct motor_status *status)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
@@ -129,15 +149,15 @@ static int era_status(struct motor_base *me, struct motor_status *status)
     /* 手册没有单独的运行状态位，这里仅根据当前速度给出“运行中”推断。 */
     if (velocity_raw != 0) {
         next.state_flags |= MOTOR_STATE_RUNNING | MOTOR_STATE_BUSY;
-    } else {
-        next.state_flags |= MOTOR_STATE_TARGET_REACHED;
     }
+    /* 实际速度为 0 只表示当前速度反馈为 0，不代表目标已经到达。 */
     if (alarm != 0U) next.state_flags |= MOTOR_STATE_FAULT;
 
     /* 整个状态快照读取成功后，才同步设备反馈缓存及其有效位。 */
     self->cached_position = position;
-    self->cached_velocity = next.velocity;
-    self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION | MOTOR_CACHE_VALID_VELOCITY;
+    self->cached_actual_velocity = next.velocity;
+    self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_POSITION |
+                                MOTOR_ERA_CACHE_VALID_ACTUAL_VELOCITY;
     *status = next;
     return MOTOR_OK;
 }
@@ -158,13 +178,9 @@ static int era_move_absolute(struct motor_base *me, int64_t position)
 static int era_set_velocity(struct motor_base *me, int32_t velocity)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
+
     if (velocity < 0 || velocity > 3000) return MOTOR_ERR_RANGE;
-    int ret = era_write(self, ERA_REG_TARGET_SPEED, (uint16_t)velocity);
-    if (ret == MOTOR_OK) {
-        self->cached_velocity = velocity;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
-    }
-    return ret;
+    return era_write_target_velocity(self, velocity);
 }
 static int era_get_velocity(struct motor_base *me, int32_t *velocity)
 {
@@ -174,8 +190,8 @@ static int era_get_velocity(struct motor_base *me, int32_t *velocity)
     if (ret == MOTOR_OK) {
         /* 设备原始值为 0.1 r/min，公共接口返回手册定义的 r/min。 */
         *velocity = (int32_t)raw / 10;
-        self->cached_velocity = *velocity;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+        self->cached_actual_velocity = *velocity;
+        self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_ACTUAL_VELOCITY;
     }
     return ret;
 }
@@ -198,7 +214,7 @@ static int era_get_position(struct motor_base *me, int64_t *position)
     if (ret == MOTOR_OK) {
         *position = value;
         self->cached_position = value;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION;
+        self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_POSITION;
     }
     return ret;
 }
@@ -236,7 +252,7 @@ static int era_get_mode(struct motor_base *me, uint32_t *mode)
     if (ret == MOTOR_OK) {
         *mode = raw;
         self->cached_special_function = raw;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_SPECIAL_FUNCTION;
+        self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_SPECIAL_FUNCTION;
     }
     return ret;
 }
@@ -284,7 +300,7 @@ static int motor_era_set_special_function(struct motor_era *motor, uint32_t func
     ret = era_write(motor, ERA_REG_SPECIAL, (uint16_t)function);
     if (ret == MOTOR_OK) {
         motor->cached_special_function = function;
-        motor->cache_valid_fields |= MOTOR_CACHE_VALID_SPECIAL_FUNCTION;
+        motor->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_SPECIAL_FUNCTION;
     }
     return ret;
 }
@@ -299,10 +315,9 @@ static int motor_era_set_multiturn_zero(struct motor_era *motor)
 }
 
 static const struct motor_ops era_ops = {
-    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE,
+    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP,
     .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
-    /* 手册未确认独立停止协议，不能用“目标速度写 0”代替安全停止。 */
-    .stop = NULL, .quick_stop = NULL, .reset = NULL, .clear_fault = NULL,
+    .stop = era_stop, .quick_stop = NULL, .reset = NULL, .clear_fault = NULL,
 };
 static const struct motor_motion_ops era_motion_ops = {
     .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
@@ -339,6 +354,10 @@ int motor_era_init(struct motor_era *motor, const char *name,
     /* 禁止在活动对象上覆盖共享总线端点或缓存状态。 */
     if (motor->base.is_constructed || motor->base.mutex != NULL) return MOTOR_ERR_BUSY;
     motor->endpoint = *endpoint;
+    motor->cached_target_velocity = 0;
+    motor->cached_actual_velocity = 0;
+    motor->cached_position = 0;
+    motor->cached_special_function = 0;
     motor->cache_valid_fields = 0U;
     return motor_base_init(&motor->base, name, &era_ops,
                            &era_motion_ops, &era_feedback_ops, &era_config_ops);

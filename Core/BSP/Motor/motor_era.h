@@ -13,14 +13,27 @@
 #include "motor_modbus.h"
 
 
+/*
+ * 时代电机专用缓存有效位。
+ *
+ * 目标速度和实际速度必须分别记录：目标速度来自最近一次成功写入，
+ * 实际速度来自 0x10 反馈读取，二者即使数值相同也不能互相替代。
+ */
+#define MOTOR_ERA_CACHE_VALID_POSITION        (UINT32_C(1) << 0)
+#define MOTOR_ERA_CACHE_VALID_TARGET_VELOCITY    (UINT32_C(1) << 1)
+#define MOTOR_ERA_CACHE_VALID_ACTUAL_VELOCITY    (UINT32_C(1) << 2)
+#define MOTOR_ERA_CACHE_VALID_SPECIAL_FUNCTION (UINT32_C(1) << 3)
+
 /* 时代电机具体对象；专用缓存不放入公共 motor_base，避免污染基类。 */
 struct motor_era {
     /* 公共基类句柄和分组 ops 表。 */
     struct motor_base base;
     /* Modbus 通信端点：共享总线对象和本设备从站地址。 */
     struct motor_modbus_endpoint endpoint;
-    /* 最近一次确认成功的速度，单位为手册规定的 r/min。 */
-    int32_t cached_velocity;
+    /* 最近一次确认成功的目标速度，单位为手册规定的整数 r/min。 */
+    int32_t cached_target_velocity;
+    /* 最近一次从 0x10 反馈读取成功的实际速度，单位为整数 r/min。 */
+    int32_t cached_actual_velocity;
     /* 最近一次确认成功的多圈位置/脉冲计数。 */
     int32_t cached_position;
     /* 最近一次确认成功的设备专用功能值。 */

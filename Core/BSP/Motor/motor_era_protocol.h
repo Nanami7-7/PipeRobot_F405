@@ -13,17 +13,23 @@
 
 struct motor_era;
 
-/* 发送 0x78 增量位置命令，并在响应成功后更新位置缓存。 */
+/* 发送 0x78 增量位置命令；响应只作为事务确认，不更新实际位置缓存。 */
 int motor_era_protocol_write_relative_position(struct motor_era *motor,
                                                int32_t position);
 
-/* 发送 0x7B 绝对位置命令，并在响应成功后更新位置缓存。 */
+/* 发送 0x7B 绝对位置命令；响应只作为事务确认，不更新实际位置缓存。 */
 int motor_era_protocol_write_absolute_position(struct motor_era *motor,
                                                int32_t position);
 
+/* 校验 0x78/0x7B 的完整 8 字节正常响应，不解析或更新位置缓存。 */
+int motor_era_protocol_validate_position_response(uint8_t expected_function,
+                                                  const uint8_t *response,
+                                                  uint16_t response_length);
+
 /*
- * 解析时代电机专用位置响应。
+ * 解析时代电机专用位置响应中的命令回显位置。
  * response 必须是已经由 modbus_bus 校验过 CRC 的完整 8 字节 RTU 帧。
+ * 解析结果仅供诊断/测试使用，不代表 0x16/0x17 的实际位置反馈。
  */
 int motor_era_protocol_parse_position_response(uint8_t expected_function,
                                                const uint8_t *response,

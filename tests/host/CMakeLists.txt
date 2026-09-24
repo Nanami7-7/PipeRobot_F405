@@ -57,3 +57,17 @@ target_include_directories(test_motor_stepper_profile BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Modbus"
     "${REPO_ROOT}/Core/Common")
 add_test(NAME motor_stepper_profile COMMAND test_motor_stepper_profile)
+
+add_executable(test_motor_era
+    test_motor_era.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_era.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_era_protocol.c")
+target_include_directories(test_motor_era BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/BSP/Motor"
+    "${REPO_ROOT}/Core/BSP/Modbus"
+    "${REPO_ROOT}/Core/Common")
+add_test(NAME motor_era COMMAND test_motor_era)
