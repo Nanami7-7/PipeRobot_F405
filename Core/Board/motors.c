@@ -45,6 +45,9 @@ static const struct motor_board_config s_stepper_1_config = {
     .stepper_config = {
         .control_mode = MOTOR_STEPPER_CONTROL_OPEN_LOOP,
         .feedback_type = MOTOR_STEPPER_FEEDBACK_NONE,
+        /* 只记录期望初始模式；启动时读取真实 0x6007，不强制覆盖设备。 */
+        .default_mode = MOTOR_STEPPER_MODE_POSITION,
+        .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
         .feature_mask = MOTOR_STEPPER_COMMON_FEATURES
     }
 };
@@ -55,6 +58,8 @@ static const struct motor_board_config s_stepper_2_config = {
         .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
         /* 暂按现有资料配置为增量式反馈，待实机确认；不是自动识别结果。 */
         .feedback_type = MOTOR_STEPPER_FEEDBACK_INCREMENTAL,
+        .default_mode = MOTOR_STEPPER_MODE_POSITION,
+        .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
         .feature_mask = MOTOR_STEPPER_COMMON_FEATURES | MOTOR_STEPPER_FEATURE_CLOSED_LOOP
     }
 };

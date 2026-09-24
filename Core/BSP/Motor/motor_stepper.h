@@ -41,6 +41,23 @@ enum motor_stepper_mode {
 };
 
 /*
+ * 工作模式允许掩码：每一位对应一个 0x6007 工作模式值。
+ * 该掩码只描述“本实例允许切换到哪些控制模式”，不描述控制方式
+ * （开环/闭环）或反馈器类型；三者必须保持独立配置。
+ */
+#define MOTOR_STEPPER_MODE_MASK_POSITION \
+    (UINT32_C(1) << MOTOR_STEPPER_MODE_POSITION)
+#define MOTOR_STEPPER_MODE_MASK_SPEED \
+    (UINT32_C(1) << MOTOR_STEPPER_MODE_SPEED)
+#define MOTOR_STEPPER_MODE_MASK_PP \
+    (UINT32_C(1) << MOTOR_STEPPER_MODE_PP)
+#define MOTOR_STEPPER_MODE_MASK_PV \
+    (UINT32_C(1) << MOTOR_STEPPER_MODE_PV)
+#define MOTOR_STEPPER_MODE_MASK_ALL \
+    (MOTOR_STEPPER_MODE_MASK_POSITION | MOTOR_STEPPER_MODE_MASK_SPEED | \
+     MOTOR_STEPPER_MODE_MASK_PP | MOTOR_STEPPER_MODE_MASK_PV)
+
+/*
  * PMC006B6 专属扩展组开关。
  * 具体接口由 motor_stepper_extension.h 提供；关闭某组后不得发送对应帧。
  */
@@ -66,13 +83,19 @@ typedef uint32_t motor_stepper_feature_mask_t;
      MOTOR_STEPPER_FEATURE_OFFLINE)
 
 /*
- * 每个 PMC006B6 实例的控制方式、反馈类型和扩展配置。
+ * 每个 PMC006B6 实例的控制方式、反馈器类型、默认工作模式和扩展配置。
  * control_mode 描述驱动控制策略；feedback_type 描述实物反馈器类型，二者不能互相推断。
+ * default_mode 描述启动时希望使用的工作模式，但初始化阶段只读取真实 0x6007，
+ * 不会因为设备当前模式与该期望值不一致而失败，也不会自动写入设备。
+ * allowed_mode_mask 限制运行期间允许通过 SET_MODE 切换到的工作模式。
+ * 为兼容旧调用者，allowed_mode_mask 为 0 时按全部已知模式处理。
  * 开环模式即使配置了反馈器类型，也不会公开编码器位置或闭环实时速度接口。
  */
 struct motor_stepper_config {
     enum motor_stepper_control_mode control_mode;
     enum motor_stepper_feedback_type feedback_type;
+    enum motor_stepper_mode default_mode;
+    uint32_t allowed_mode_mask;
     motor_stepper_feature_mask_t feature_mask;
 };
 

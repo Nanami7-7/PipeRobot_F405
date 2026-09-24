@@ -24,6 +24,8 @@ COMMANDS = {
     0x30: "STOP",
     0x31: "STOP_ALL",
     0x40: "GET_STATUS",
+    0x50: "GET_MODE",
+    0x51: "SET_MODE",
 }
 
 REQUEST_LENGTHS = {
@@ -38,6 +40,8 @@ REQUEST_LENGTHS = {
     0x30: 0,
     0x31: 0,
     0x40: 0,
+    0x50: 0,
+    0x51: 1,
 }
 
 # 文档中的真实示例行全部使用两位十六进制字节；占位字段不会被识别。
@@ -147,6 +151,11 @@ def validate_axis(frame) -> None:
     elif command in (0x10, 0x11, 0x20, 0x21, 0x22, 0x30, 0x40):
         if axis not in (1, 2, 3):
             fail(f"line {line_no}: command 0x{command:02X} requires axis 1..3")
+    elif command in (0x50, 0x51):
+        # 轴 3 允许进入协议，以便设备明确返回 NOT_SUPPORTED；不会访问 0x6007。
+        allowed = (1, 2, 3)
+        if axis not in allowed:
+            fail(f"line {line_no}: command 0x{command:02X} requires a PMC006B6 axis")
 
 
 def validate_request_shape(frame) -> None:
@@ -170,6 +179,8 @@ def validate_request_shape(frame) -> None:
         fail(f"line {line_no}: position command must carry one i64 LE")
     if command == 0x22 and len(payload) != 4:
         fail(f"line {line_no}: SET_VELOCITY must carry one i32 LE")
+    if command == 0x51 and payload[0] not in (0x00, 0x01, 0x04, 0x05):
+        fail(f"line {line_no}: SET_MODE contains an invalid mode value")
 
 
 def validate_response_shape(frame) -> None:
@@ -210,6 +221,14 @@ def validate_response_shape(frame) -> None:
     elif command == 0x40:
         if len(payload) != 40:
             fail(f"line {line_no}: GET_STATUS response payload must be 40 bytes")
+    elif command in (0x50, 0x51):
+        if result == 0:
+            if len(payload) != 3:
+                fail(f"line {line_no}: successful {COMMANDS[command]} response must contain result and mode")
+            if payload[2] not in (0x00, 0x01, 0x04, 0x05):
+                fail(f"line {line_no}: {COMMANDS[command]} returned an invalid mode value")
+        elif len(payload) != 2:
+            fail(f"line {line_no}: failed {COMMANDS[command]} response must contain result only")
     elif len(payload) != 2:
         fail(
             f"line {line_no}: {COMMANDS[command]} response must contain result only"
@@ -407,6 +426,41 @@ def validate_semantic_examples(frames) -> None:
         axis=0,
         payload=b"",
     )
+    require_frame(
+        request_frames,
+        "GET_MODE request",
+        command=0x50,
+        axis=1,
+        payload=b"",
+    )
+    require_frame(
+        response_frames,
+        "successful GET_MODE response",
+        command=0x50,
+        axis=1,
+        payload=bytes.fromhex("00 00 00"),
+    )
+    require_frame(
+        request_frames,
+        "SET_MODE request",
+        command=0x51,
+        axis=1,
+        payload=bytes.fromhex("04"),
+    )
+    require_frame(
+        response_frames,
+        "successful SET_MODE response",
+        command=0x51,
+        axis=1,
+        payload=bytes.fromhex("00 00 04"),
+    )
+    require_frame(
+        response_frames,
+        "axis-3 SET_MODE NOT_SUPPORTED response",
+        command=0x51,
+        axis=3,
+        payload=bytes.fromhex("07 00"),
+    )
 
 
 def validate_document_scope(text: str) -> None:
@@ -433,6 +487,10 @@ def validate_document_scope(text: str) -> None:
         "写目标速度 `0`",
         "统一使用有符号数",
         "不定义独立方向命令",
+        "GET_MODE",
+        "SET_MODE",
+        "0x6007",
+        "effective_mode",
     )
     for phrase in required_phrases:
         if phrase not in text:

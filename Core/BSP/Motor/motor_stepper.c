@@ -311,25 +311,66 @@ static int stepper_mode_is_valid(uint32_t mode)
            mode == MOTOR_STEPPER_MODE_PV;
 }
 
+/*
+ * 旧调用者没有填写 allowed_mode_mask 时，兼容地开放全部已知模式。
+ * 非零掩码只允许使用头文件中公开的四个工作模式位。
+ */
+static uint32_t stepper_effective_allowed_mode_mask_value(uint32_t mask)
+{
+    return mask == 0U ? MOTOR_STEPPER_MODE_MASK_ALL : mask;
+}
+
+static uint32_t stepper_effective_allowed_mode_mask(
+    const struct motor_stepper *self)
+{
+    return stepper_effective_allowed_mode_mask_value(
+        self->config.allowed_mode_mask);
+}
+
+/* 直接读取 0x6007，并拒绝手册之外的模式值；本函数不修改缓存。 */
+static int stepper_read_mode(struct motor_stepper *self, uint32_t *mode)
+{
+    uint16_t raw = 0U;
+    int ret;
+
+    if (mode == NULL) return MOTOR_ERR_INVALID;
+    ret = stepper_read(self, PMC_REG_MODE, &raw);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    if (!stepper_mode_is_valid(raw)) {
+        return MOTOR_ERR_PROTOCOL;
+    }
+    *mode = raw;
+    return MOTOR_OK;
+}
+
+/* 读取当前工作模式并在成功校验后更新缓存。 */
+static int stepper_refresh_mode(struct motor_stepper *self, uint32_t *mode)
+{
+    uint32_t current_mode;
+    int ret;
+
+    if (mode == NULL) return MOTOR_ERR_INVALID;
+    ret = stepper_read_mode(self, &current_mode);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    self->cached_mode = current_mode;
+    self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
+    *mode = current_mode;
+    return MOTOR_OK;
+}
+
 /* 读取当前工作模式；缓存只用于减少重复读，不把初始零值当作有效模式。 */
 static int stepper_get_current_mode(struct motor_stepper *self, uint32_t *mode)
 {
-    uint16_t raw;
-    int ret;
-
     if (mode == NULL) return MOTOR_ERR_INVALID;
     if ((self->cache_valid_fields & MOTOR_CACHE_VALID_MODE) != 0U) {
         *mode = self->cached_mode;
         return MOTOR_OK;
     }
-
-    ret = stepper_read(self, PMC_REG_MODE, &raw);
-    if (ret == MOTOR_OK) {
-        self->cached_mode = raw;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
-        *mode = raw;
-    }
-    return ret;
+    return stepper_refresh_mode(self, mode);
 }
 
 static const struct stepper_parameter_policy *stepper_find_policy(
@@ -413,12 +454,28 @@ static int stepper_check_basic_u16(uint32_t mode, uint32_t value)
     return MOTOR_OK;
 }
 
-/* ops 回调只检查共享总线；公共状态由 motor_base 包装函数维护。 */
+/*
+ * ops 回调先检查共享总线，再读取设备真实工作模式。
+ * default_mode 只是 Board 对该轴的期望配置；即使真实 0x6007 与之不一致，
+ * 也不在启动阶段强制改写，更不能因此让初始化失败。这样可以避免设备上电
+ * 后因非易失参数与软件配置暂时不同而被错误阻断，同时缓存的仍是真实读值。
+ */
 static int stepper_init_op(struct motor_base *me)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    return modbus_bus_is_initialized(self->endpoint.bus) ?
-           MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
+    uint32_t actual_mode;
+    int ret;
+
+    if (!modbus_bus_is_initialized(self->endpoint.bus)) {
+        return MOTOR_ERR_NOT_INITIALIZED;
+    }
+    ret = stepper_refresh_mode(self, &actual_mode);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    (void)actual_mode;
+    /* 有意不比较失败：default_mode 不是启动时的强制写入命令。 */
+    return MOTOR_OK;
 }
 
 static int stepper_enable(struct motor_base *me)
@@ -686,16 +743,38 @@ static int stepper_get_encoder_position(struct motor_base *me, int64_t *position
 static int stepper_set_mode(struct motor_base *me, uint32_t mode)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    uint32_t verified_mode;
     int ret;
 
     if (!stepper_mode_is_valid(mode)) return MOTOR_ERR_RANGE;
-    ret = stepper_apply_policy(self, STEPPER_PARAMETER_MODE, mode);
-    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
-    if (ret == MOTOR_OK) {
-        self->cached_mode = mode;
-        self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
+    if ((stepper_effective_allowed_mode_mask(self) &
+         (UINT32_C(1) << mode)) == 0U) {
+        /* 模式值本身合法，但被当前轴的配置策略禁止。 */
+        return MOTOR_ERR_NOT_IMPLEMENTED;
     }
-    return ret;
+    ret = stepper_apply_policy(self, STEPPER_PARAMETER_MODE, mode);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    ret = stepper_write(self, PMC_REG_MODE, (uint16_t)mode);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+
+    /* 写入成功不等于设备已经接受；必须读回 0x6007 后才能更新缓存。 */
+    ret = stepper_read_mode(self, &verified_mode);
+    if (ret != MOTOR_OK) {
+        self->cache_valid_fields &= ~MOTOR_CACHE_VALID_MODE;
+        return ret;
+    }
+    if (verified_mode != mode) {
+        /* 读回不一致时设备状态未知，不能保留旧缓存继续误导上层。 */
+        self->cache_valid_fields &= ~MOTOR_CACHE_VALID_MODE;
+        return MOTOR_ERR_PROTOCOL;
+    }
+    self->cached_mode = verified_mode;
+    self->cache_valid_fields |= MOTOR_CACHE_VALID_MODE;
+    return MOTOR_OK;
 }
 
 static int stepper_get_mode(struct motor_base *me, uint32_t *mode)
@@ -3132,6 +3211,17 @@ int motor_stepper_init(struct motor_stepper *motor,
         return MOTOR_ERR_INVALID;
     }
     if ((config->feature_mask & ~MOTOR_STEPPER_FEATURE_ALL) != 0U) {
+        return MOTOR_ERR_INVALID;
+    }
+    if (!stepper_mode_is_valid(config->default_mode)) {
+        return MOTOR_ERR_INVALID;
+    }
+    if (config->allowed_mode_mask != 0U &&
+        (config->allowed_mode_mask & ~MOTOR_STEPPER_MODE_MASK_ALL) != 0U) {
+        return MOTOR_ERR_INVALID;
+    }
+    if ((stepper_effective_allowed_mode_mask_value(config->allowed_mode_mask) &
+         (UINT32_C(1) << config->default_mode)) == 0U) {
         return MOTOR_ERR_INVALID;
     }
     if (config->control_mode == MOTOR_STEPPER_CONTROL_CLOSED_LOOP &&
