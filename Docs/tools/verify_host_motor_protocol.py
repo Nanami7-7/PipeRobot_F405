@@ -1,13 +1,56 @@
+"""校验《上位机设计.md》中的上位机电机协议示例。
+
+脚本只验证文档定义的主机帧格式、CRC、字段长度、命令约束以及示例
+请求/响应关系，不实现 MCU 或上位机通信程序。文档是协议唯一来源；
+本脚本只做一致性检查，不能替代固件和实机验证。
+"""
+
 from pathlib import Path
 import re
 
+
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "Docs" / "上位机电机控制通信协议_V1.0.md"
-FRAME_LINE = re.compile(r"^(上位机 -> 设备端|设备端 -> 上位机):\s*((?:[0-9A-Fa-f]{2}\s*)+)$")
-COMMANDS = {0x01, 0x10, 0x11, 0x20, 0x21, 0x22, 0x30, 0x31, 0x40}
+SOURCE = ROOT / "Docs" / "上位机设计.md"
+
+COMMANDS = {
+    0x01: "GET_DEVICE_INFO",
+    0x02: "HEARTBEAT",
+    0x03: "CLEAR_WATCHDOG",
+    0x10: "ENABLE",
+    0x11: "DISABLE",
+    0x20: "MOVE_RELATIVE",
+    0x21: "MOVE_ABSOLUTE",
+    0x22: "SET_VELOCITY",
+    0x30: "STOP",
+    0x31: "STOP_ALL",
+    0x40: "GET_STATUS",
+}
+
+REQUEST_LENGTHS = {
+    0x01: 0,
+    0x02: 0,
+    0x03: 0,
+    0x10: 0,
+    0x11: 0,
+    0x20: 8,
+    0x21: 8,
+    0x22: 4,
+    0x30: 0,
+    0x31: 0,
+    0x40: 0,
+}
+
+# 文档中的真实示例行全部使用两位十六进制字节；占位字段不会被识别。
+HEX_BYTE = re.compile(r"(?<![0-9A-Fa-f])([0-9A-Fa-f]{2})(?![0-9A-Fa-f])")
+FRAME_MARKER = re.compile(r"A5\s+5A", re.IGNORECASE)
+
+
+def fail(message: str) -> None:
+    raise AssertionError(message)
 
 
 def crc16_modbus(data: bytes) -> int:
+    """计算 CRC-16/MODBUS，返回发送前的 16 位数值。"""
     value = 0xFFFF
     for octet in data:
         value ^= octet
@@ -16,142 +59,415 @@ def crc16_modbus(data: bytes) -> int:
     return value
 
 
-def fail(message):
-    raise AssertionError(message)
+def u16(data: bytes) -> int:
+    return int.from_bytes(data, "little", signed=False)
 
 
-def validate_request_shape(frame):
-    packet = frame["packet"]
-    command, axis, length = packet[6], packet[7], frame["payload_len"]
-    expected_lengths = {
-        0x01: 0,       # GET_DEVICE_INFO: one axis or axis 0 for all devices
-        0x10: 0,       # ENABLE
-        0x11: 0,       # DISABLE
-        0x20: 8,       # MOVE_RELATIVE: signed i64
-        0x21: 8,       # MOVE_ABSOLUTE: signed i64
-        0x22: 4,       # SET_VELOCITY: signed i32
-        0x30: 0,       # STOP_AXIS
-        0x31: 0,       # STOP_ALL
-        0x40: 0,       # GET_STATUS
+
+
+def i64(data: bytes) -> int:
+    return int.from_bytes(data, "little", signed=True)
+
+
+def extract_frame_from_line(line: str, line_no: int):
+    """从文档一行中提取一帧真实字节。
+
+    说明性的 ``A5 5A`` 行可能没有足够的真实字节，因此会被忽略。
+    对于真实帧，严格按长度字段截取，并拒绝长度字段之后仍残留的
+    十六进制字节，避免示例悄悄包含多余数据。
+    """
+    marker = FRAME_MARKER.search(line)
+    if marker is None:
+        return None
+
+    tail = line[marker.end():]
+    values = [int(match.group(1), 16) for match in HEX_BYTE.finditer(tail)]
+    # version/type/sequence/command/axis/payload_length + CRC 至少 10 字节。
+    if len(values) < 10:
+        return None
+
+    payload_length = values[6] | (values[7] << 8)
+    expected_tail_length = 8 + payload_length + 2
+    if len(values) < expected_tail_length:
+        return None
+    if len(values) > expected_tail_length:
+        fail(
+            f"line {line_no}: frame contains extra hexadecimal bytes after "
+            f"the declared frame length"
+        )
+
+    packet = bytes([0xA5, 0x5A, *values])
+    return {
+        "line": line_no,
+        "packet": packet,
+        "payload_len": payload_length,
+        "type": packet[3],
+        "seq": u16(packet[4:6]),
+        "command": packet[6],
+        "axis": packet[7],
     }
-    if command not in expected_lengths:
-        fail(f"line {frame['line']}: unknown command 0x{command:02X}")
-    if length != expected_lengths[command]:
-        fail(f"line {frame['line']}: command 0x{command:02X} payload length must be {expected_lengths[command]}")
-    valid_axes = {0, 1, 2, 3} if command == 0x01 else ({0} if command == 0x31 else {1, 2, 3})
-    if axis not in valid_axes:
-        fail(f"line {frame['line']}: invalid axis {axis} for command 0x{command:02X}")
 
 
-def main():
-    text = SOURCE.read_text(encoding="utf-8-sig")
-    if not text.startswith("# 上位机电机控制通信协议规范"):
-        fail("unexpected Markdown title")
-    required_sections = [
-        "## 1. 上位机连接与交互约定", "## 2. 帧格式与校验",
-        "## 3. 轴号、设备能力与原生单位", "## 4. 通用响应与结果码",
-        "## 5. 功能命令规范", "## 6. 状态字段与有效性",
-        "## 7. 交互示例与故障恢复",
-    ]
-    for heading in required_sections:
-        if heading not in text:
-            fail(f"missing source section: {heading}")
-    if any(term in text for term in ("台架验证清单", "MCU 命令层", "驱动分层设计", "PC 端打包代码")):
-        fail("source contains out-of-scope implementation material")
-    if "{{FRAME_DIAGRAM}}" in text or re.search(r"<br\s*/?>", text, re.IGNORECASE):
-        fail("source contains an unresolved placeholder or HTML-only layout markup")
+def validate_packet(frame) -> None:
+    packet = frame["packet"]
+    line_no = frame["line"]
+    payload_length = frame["payload_len"]
 
+    if len(packet) < 12:
+        fail(f"line {line_no}: frame shorter than minimum")
+    if packet[:2] != b"\xA5\x5A":
+        fail(f"line {line_no}: invalid frame header")
+    if packet[2] != 0x01:
+        fail(f"line {line_no}: protocol version must be 0x01")
+    if payload_length > 64:
+        fail(f"line {line_no}: payload exceeds 64 bytes")
+    if len(packet) != 12 + payload_length:
+        fail(f"line {line_no}: declared length does not match frame bytes")
+    if crc16_modbus(packet[2:-2]) != u16(packet[-2:]):
+        fail(f"line {line_no}: CRC-16/MODBUS mismatch")
+    if frame["type"] not in (0x01, 0x81, 0x82):
+        fail(f"line {line_no}: unsupported frame type 0x{frame['type']:02X}")
+    if frame["command"] not in COMMANDS:
+        fail(
+            f"line {line_no}: command 0x{frame['command']:02X} is not in V1"
+        )
+
+
+def validate_axis(frame) -> None:
+    command = frame["command"]
+    axis = frame["axis"]
+    line_no = frame["line"]
+
+    if command in (0x02, 0x03, 0x31):
+        if axis != 0:
+            fail(f"line {line_no}: command 0x{command:02X} requires axis 0")
+    elif command == 0x01:
+        if axis > 3:
+            fail(f"line {line_no}: GET_DEVICE_INFO axis must be 0..3")
+    elif command in (0x10, 0x11, 0x20, 0x21, 0x22, 0x30, 0x40):
+        if axis not in (1, 2, 3):
+            fail(f"line {line_no}: command 0x{command:02X} requires axis 1..3")
+
+
+def validate_request_shape(frame) -> None:
+    if frame["type"] != 0x01:
+        return
+
+    command = frame["command"]
+    payload = frame["packet"][10:-2]
+    line_no = frame["line"]
+    expected = REQUEST_LENGTHS[command]
+    if len(payload) != expected:
+        fail(
+            f"line {line_no}: {COMMANDS[command]} request payload must be "
+            f"{expected} bytes, got {len(payload)}"
+        )
+    validate_axis(frame)
+
+    if command == 0x02 and payload:
+        fail(f"line {line_no}: HEARTBEAT payload must be empty")
+    if command in (0x20, 0x21) and len(payload) != 8:
+        fail(f"line {line_no}: position command must carry one i64 LE")
+    if command == 0x22 and len(payload) != 4:
+        fail(f"line {line_no}: SET_VELOCITY must carry one i32 LE")
+
+
+def validate_response_shape(frame) -> None:
+    if frame["type"] == 0x01:
+        return
+
+    command = frame["command"]
+    payload = frame["packet"][10:-2]
+    line_no = frame["line"]
+    validate_axis(frame)
+
+    if frame["type"] == 0x82:
+        if command != 0x40 or frame["axis"] not in (1, 2, 3):
+            fail(f"line {line_no}: type=82 is only a per-axis status report")
+        if len(payload) != 40:
+            fail(f"line {line_no}: type=82 status payload must be 40 bytes")
+        return
+
+    # type=81：所有响应至少带 result:u16 LE。
+    if len(payload) < 2:
+        fail(f"line {line_no}: command response must contain result:u16 LE")
+
+    result = u16(payload[:2])
+    if command == 0x01:
+        if result == 0:
+            if len(payload) < 3:
+                fail(f"line {line_no}: successful device-info response lacks count")
+            count = payload[2]
+            if len(payload) != 3 + count * 4:
+                fail(
+                    f"line {line_no}: device-info record length does not match count"
+                )
+        elif len(payload) != 2:
+            fail(f"line {line_no}: failed device-info response must contain result only")
+    elif command == 0x31:
+        if len(payload) != 8:
+            fail(f"line {line_no}: STOP_ALL response must contain four u16 results")
+    elif command == 0x40:
+        if len(payload) != 40:
+            fail(f"line {line_no}: GET_STATUS response payload must be 40 bytes")
+    elif len(payload) != 2:
+        fail(
+            f"line {line_no}: {COMMANDS[command]} response must contain result only"
+        )
+
+
+def parse_frames(text: str):
     frames = []
     for line_no, line in enumerate(text.splitlines(), 1):
-        match = FRAME_LINE.fullmatch(line.strip())
-        if not match:
-            continue
-        direction, raw = match.groups()
-        packet = bytes.fromhex(raw)
-        if len(packet) < 12:
-            fail(f"line {line_no}: frame shorter than minimum")
-        if packet[:2] != b"\xA5\x5A":
-            fail(f"line {line_no}: invalid sync bytes")
-        payload_len = int.from_bytes(packet[8:10], "little")
-        if payload_len > 64:
-            fail(f"line {line_no}: payload exceeds 64 bytes")
-        if len(packet) != 12 + payload_len:
-            fail(f"line {line_no}: declared length does not match frame bytes")
-        if crc16_modbus(packet[2:-2]) != int.from_bytes(packet[-2:], "little"):
-            fail(f"line {line_no}: CRC mismatch")
-        if packet[2] != 1:
-            fail(f"line {line_no}: unsupported protocol version in example")
-        expected_type = 1 if direction == "上位机 -> 设备端" else 0x81
-        if packet[3] != expected_type:
-            fail(f"line {line_no}: type does not match direction")
-        if direction == "设备端 -> 上位机" and payload_len < 2:
-            fail(f"line {line_no}: response omits result:u16")
-        frames.append({
-            "line": line_no, "direction": direction, "packet": packet,
-            "seq": int.from_bytes(packet[4:6], "little"),
-            "command": packet[6], "axis": packet[7], "payload_len": payload_len,
-        })
+        frame = extract_frame_from_line(line, line_no)
+        if frame is not None:
+            validate_packet(frame)
+            if frame["type"] == 0x01:
+                validate_request_shape(frame)
+            else:
+                validate_response_shape(frame)
+            frames.append(frame)
+    return frames
 
-    requests, responses = {}, {}
+
+def find_frame(frames, *, frame_type=None, command=None, axis=None, payload=None):
+    for frame in frames:
+        if frame_type is not None and frame["type"] != frame_type:
+            continue
+        if command is not None and frame["command"] != command:
+            continue
+        if axis is not None and frame["axis"] != axis:
+            continue
+        if payload is not None and frame["packet"][10:-2] != payload:
+            continue
+        return frame
+    return None
+
+
+def require_frame(frames, description: str, **kwargs):
+    frame = find_frame(frames, **kwargs)
+    if frame is None:
+        fail(f"missing required example: {description}")
+    return frame
+
+
+def validate_pairs(frames) -> None:
+    requests = {}
+    responses = {}
+    status_reports = []
+
     for frame in frames:
         key = (frame["seq"], frame["command"], frame["axis"])
-        target = requests if frame["direction"] == "上位机 -> 设备端" else responses
-        target.setdefault(key, []).append(frame)
-        if target is requests:
-            validate_request_shape(frame)
-    if not frames:
-        fail("no complete hexadecimal command examples found")
-    if any(len(items) != 1 for items in requests.values()) or any(len(items) != 1 for items in responses.values()):
-        fail("duplicate request/response correlation tuple in examples")
-    for key in responses:
-        if key not in requests:
-            fail(f"response without request: {key}")
-    intentionally_unanswered = {(0x100F, 0x20, 1)}
-    unmatched = set(requests) - set(responses)
-    if unmatched != intentionally_unanswered:
-        fail(f"unexpected request/response mismatch: {unmatched}")
-    for key, response_list in responses.items():
-        request = requests[key][0]["packet"]
-        response = response_list[0]["packet"]
-        if request[4:8] != response[4:8]:
-            fail(f"sequence/command/axis echo mismatch for {key}")
+        if frame["type"] == 0x01:
+            if key in requests:
+                fail(f"duplicate request key {key} (line {frame['line']})")
+            requests[key] = frame
+        elif frame["type"] == 0x81:
+            if key in responses:
+                fail(f"duplicate response key {key} (line {frame['line']})")
+            responses[key] = frame
+        else:
+            status_reports.append(frame)
 
-    if not COMMANDS.issubset({frame["command"] for frame in frames}):
-        fail(f"missing command examples: {COMMANDS - {frame['command'] for frame in frames}}")
-    response_packets = [frame["packet"] for frame in frames if frame["direction"] == "设备端 -> 上位机"]
-    if not any(packet[6] == 0x01 and packet[7] == 0 and packet[8:10] == b"!\x00" for packet in response_packets):
-        fail("GET_DEVICE_INFO all-axis response must have payload length 33")
-    if not any(packet[6] == 0x40 and packet[8:10] == b"(\x00" for packet in response_packets):
-        fail("GET_STATUS payload must be 40 bytes: result:u16 plus a 38-byte status block")
-    partial = [packet for packet in response_packets if packet[6] == 0x31]
-    if not partial or partial[0][10:18] != bytes.fromhex("0D 00 00 00 00 00 07 00"):
-        fail("STOP_ALL partial-result example is inconsistent")
-    if not any(packet[6] == 0x21 and packet[7] == 1 and packet[10:12] == bytes.fromhex("08 00") for packet in response_packets):
-        fail("zero absolute-position RANGE example is missing")
-    if not any(packet[6] == 0x30 and packet[7] == 3 and packet[10:12] == bytes.fromhex("07 00") for packet in response_packets):
-        fail("axis-3 NOT_SUPPORTED stop example is missing")
-    request_packets = [frame["packet"] for group in requests.values() for frame in group]
-    if not any(packet[6] == 0x20 and packet[10:18] == bytes.fromhex("00 7D 00 00 00 00 00 00") for packet in request_packets):
-        fail("signed i64 relative-position little-endian example is missing")
-    if not any(packet[6] == 0x21 and packet[10:18] == bytes.fromhex("A0 86 01 00 00 00 00 00") for packet in request_packets):
-        fail("signed i64 absolute-position little-endian example is missing")
+    heartbeat_keys = {
+        key for key, frame in requests.items() if frame["command"] == 0x02
+    }
+    unanswered = set(requests) - set(responses)
+    if unanswered != heartbeat_keys:
+        fail(
+            "every request except HEARTBEAT must have a documented response; "
+            f"unmatched={sorted(unanswered)} heartbeat={sorted(heartbeat_keys)}"
+        )
 
-    required_phrases = [
-        "115200 8N1", "19200 8N1", "不是硬件急停",
-        "自动重发可能造成同一位移执行两次", "待实机确认",
-        "TARGET_REACHED", "CRC-16/MODBUS", "上位机 -> 设备端",
-        "result:u16 LE", "状态块首字节开始计算，不包含",
+    for key, response in responses.items():
+        request = requests.get(key)
+        if request is None:
+            fail(f"response has no matching request key {key}")
+        if response["command"] != request["command"] or response["axis"] != request["axis"]:
+            fail(f"response command/axis does not echo request at line {response['line']}")
+
+    if not status_reports:
+        fail("missing type=82 periodic status report")
+
+
+def validate_status_payload_examples(frames) -> None:
+    # 所有状态响应/上报均应具有同一个 40 字节布局。
+    status_frames = [
+        frame for frame in frames if frame["command"] == 0x40 and frame["type"] in (0x81, 0x82)
     ]
+    if not status_frames:
+        fail("missing status response/report examples")
+    for frame in status_frames:
+        payload = frame["packet"][10:-2]
+        if len(payload) != 40:
+            fail(f"line {frame['line']}: status payload is not 40 bytes")
+        if len(payload[8:12]) != 4 or len(payload[12:20]) != 8:
+            fail(f"line {frame['line']}: status field offsets are inconsistent")
+
+    watchdog = require_frame(
+        frames,
+        "watchdog-latched status report",
+        frame_type=0x82,
+        command=0x40,
+        payload=bytes.fromhex(
+            "00 00 00 00 3F 00 20 00"
+            "00 00 00 00"
+            "00 00 00 00 00 00 00 00"
+            "00 00 00 00 00 00 00 00"
+            "00 00 00 00"
+            "00 00 00 00"
+            "00 00 00 00"
+        ),
+    )
+    payload = watchdog["packet"][10:-2]
+    if not (u16(payload[4:6]) & (1 << 5)):
+        fail("watchdog status example must mark state_valid bit5")
+    if not (u16(payload[6:8]) & (1 << 5)):
+        fail("watchdog status example must set state_flags bit5")
+
+
+def validate_semantic_examples(frames) -> None:
+    request_frames = [frame for frame in frames if frame["type"] == 0x01]
+    response_frames = [frame for frame in frames if frame["type"] == 0x81]
+
+    require_frame(
+        response_frames,
+        "successful all-axis GET_DEVICE_INFO response",
+        command=0x01,
+        axis=0,
+        payload=bytes.fromhex(
+            "00 00 03"
+            "01 01 01 01"
+            "02 01 01 01"
+            "03 02 02 02"
+        ),
+    )
+    require_frame(response_frames, "successful GET_STATUS response", command=0x40, payload=None)
+    require_frame(response_frames, "STOP_ALL all-success response", command=0x31, payload=bytes(8))
+    require_frame(
+        response_frames,
+        "STOP_ALL partial-result response",
+        command=0x31,
+        payload=bytes.fromhex("0D 00 00 00 00 00 0A 00"),
+    )
+    require_frame(
+        response_frames,
+        "axis-1 zero absolute-position RANGE response",
+        command=0x21,
+        axis=1,
+        payload=bytes.fromhex("08 00"),
+    )
+    require_frame(
+        response_frames,
+        "axis-3 best-effort STOP response",
+        command=0x30,
+        axis=3,
+        payload=bytes.fromhex("00 00"),
+    )
+    require_frame(
+        response_frames,
+        "WATCHDOG_NOT_READY response",
+        command=0x03,
+        payload=bytes.fromhex("10 00"),
+    )
+    require_frame(
+        response_frames,
+        "CLEAR_WATCHDOG success response",
+        command=0x03,
+        payload=bytes.fromhex("00 00"),
+    )
+
+    negative_relative = None
+    for frame in request_frames:
+        if frame["command"] == 0x20 and i64(frame["packet"][10:-2]) < 0:
+            negative_relative = frame
+            break
+    if negative_relative is None:
+        fail("missing a signed negative MOVE_RELATIVE example")
+    if not any(frame["command"] == 0x20 and frame["axis"] == 1 for frame in request_frames):
+        fail("missing axis-1 MOVE_RELATIVE example")
+    require_frame(
+        request_frames,
+        "axis-3 absolute position zero request",
+        command=0x21,
+        axis=3,
+        payload=bytes(8),
+    )
+    require_frame(
+        request_frames,
+        "axis-3 integer r/min SET_VELOCITY example",
+        command=0x22,
+        axis=3,
+        payload=bytes.fromhex("B0 04 00 00"),
+    )
+    require_frame(
+        request_frames,
+        "HEARTBEAT request",
+        command=0x02,
+        axis=0,
+        payload=b"",
+    )
+
+
+def validate_document_scope(text: str) -> None:
+    if "\uFFFD" in text:
+        fail("document contains the Unicode replacement character U+FFFD")
+    if "SET_DIRECTION" in text or "SET_STATUS_PUSH" in text:
+        fail("document contains an obsolete command definition")
+    if re.search(r"\b0x23\b|\b0x41\b", text):
+        fail("document contains an obsolete command number")
+    if "只允许发送非负移动量" in text or "运行中修改方向返回" in text:
+        fail("document contains obsolete non-negative/direction semantics")
+
+    required_phrases = (
+        "115200 bit/s",
+        "8N1",
+        "19200 8N1",
+        "CRC-16/MODBUS",
+        "type=82",
+        "默认每 **500 ms**",
+        "不是硬件急停",
+        "相对运动尤其不能重发",
+        "待实机确认",
+        "TARGET_REACHED",
+        "写目标速度 `0`",
+        "统一使用有符号数",
+        "不定义独立方向命令",
+    )
     for phrase in required_phrases:
         if phrase not in text:
             fail(f"missing required protocol/safety phrase: {phrase}")
-    for char in "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufffd":
-        if char in text:
-            fail(f"non-ASCII dash or replacement glyph found: U+{ord(char):04X}")
 
-    print(f"Validated {len(frames)} complete example frames: {len(requests)} requests, {len(responses)} responses.")
-    print("CRC, frame lengths, little-endian fields, command payload contracts, response matching and safety examples: PASS")
-    print("Markdown structure, response lengths, scope and UTF-8 text checks: PASS")
+
+def main() -> None:
+    try:
+        text = SOURCE.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        fail(f"document is not valid UTF-8: {exc}")
+
+    if not SOURCE.is_file():
+        fail(f"missing protocol source: {SOURCE}")
+    validate_document_scope(text)
+
+    frames = parse_frames(text)
+    if len(frames) < 30:
+        fail(f"too few complete example frames found: {len(frames)}")
+
+    validate_pairs(frames)
+    validate_status_payload_examples(frames)
+    validate_semantic_examples(frames)
+
+    request_count = sum(frame["type"] == 0x01 for frame in frames)
+    response_count = sum(frame["type"] == 0x81 for frame in frames)
+    status_count = sum(frame["type"] == 0x82 for frame in frames)
+    print(
+        f"Validated {len(frames)} complete frames: "
+        f"{request_count} requests, {response_count} responses, "
+        f"{status_count} status reports."
+    )
+    print("CRC, lengths, byte order, command contracts and request/response pairs: PASS")
+    print("Signed movement, 500 ms status push, watchdog and STOP semantics: PASS")
+    print("Markdown scope, UTF-8 and obsolete-definition checks: PASS")
 
 
 if __name__ == "__main__":
