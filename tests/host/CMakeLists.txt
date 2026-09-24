@@ -58,6 +58,13 @@ target_include_directories(test_motor_stepper_profile BEFORE PRIVATE
     "${REPO_ROOT}/Core/Common")
 add_test(NAME motor_stepper_profile COMMAND test_motor_stepper_profile)
 
+add_executable(test_host_protocol
+    test_host_protocol.c
+    "${REPO_ROOT}/Core/BSP/Host/host_protocol.c")
+target_include_directories(test_host_protocol BEFORE PRIVATE
+    "${REPO_ROOT}/Core/BSP/Host")
+add_test(NAME host_protocol COMMAND test_host_protocol)
+
 add_executable(test_motor_era
     test_motor_era.c
     fake_freertos.c
