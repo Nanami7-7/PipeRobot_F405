@@ -78,3 +78,24 @@ target_include_directories(test_motor_era BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Modbus"
     "${REPO_ROOT}/Core/Common")
 add_test(NAME motor_era COMMAND test_motor_era)
+add_executable(test_host_watchdog
+    test_host_watchdog.c
+    "${REPO_ROOT}/Core/BSP/Host/host_watchdog.c")
+target_include_directories(test_host_watchdog BEFORE PRIVATE
+    "${REPO_ROOT}/Core/BSP/Host")
+add_test(NAME host_watchdog COMMAND test_host_watchdog)
+
+add_executable(test_host_transport
+    test_host_transport.c
+    "${REPO_ROOT}/Core/BSP/Host/host_transport.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_protocol.c")
+target_include_directories(test_host_transport BEFORE PRIVATE
+    "${REPO_ROOT}/Core/BSP/Host")
+add_test(NAME host_transport COMMAND test_host_transport)
+add_executable(test_host_status_reporter
+    test_host_status_reporter.c
+    "${REPO_ROOT}/Core/BSP/Host/host_protocol.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_status_reporter.c")
+target_include_directories(test_host_status_reporter BEFORE PRIVATE
+    "${REPO_ROOT}/Core/BSP/Host")
+add_test(NAME host_status_reporter COMMAND test_host_status_reporter)
