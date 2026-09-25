@@ -11,6 +11,57 @@ static bool time_reached(uint32_t now_ms, uint32_t deadline_ms)
     return (int32_t)(now_ms - deadline_ms) >= 0;
 }
 
+static void reset_watchdog_stop_results(struct host_service *service)
+{
+    uint8_t axis;
+
+    if (service == NULL) {
+        return;
+    }
+
+    service->watchdog_stop_attempted = false;
+    for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        service->watchdog_stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
+    }
+}
+
+/*
+ * 看门狗锁存后的保护动作。
+ *
+ * 该动作必须在任务上下文执行，并且逐轴独立尝试。不能因为一轴没有
+ * 初始化或停止失败而跳过其他轴；也不能用写速度 0 替代公共 motor_stop()。
+ * 具体驱动是否支持 STOP 由 motor_base/驱动能力契约决定。
+ */
+static int perform_watchdog_safety_stop(struct host_service *service)
+{
+    uint8_t axis;
+    int first_error = HOST_SERVICE_OK;
+
+    if (service == NULL) {
+        return HOST_SERVICE_ERR_INVALID_ARGUMENT;
+    }
+    if (!host_watchdog_is_latched(&service->watchdog) ||
+        service->watchdog_stop_attempted) {
+        return HOST_SERVICE_OK;
+    }
+
+    /* 先置位，保证同一次任务调度或回调重入时不会重复下发停止。 */
+    service->watchdog_stop_attempted = true;
+    for (axis = 1U; axis <= HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        struct motor_base *motor = service->axes[axis - 1U];
+        int ret = motor == NULL
+                      ? MOTOR_ERR_NOT_INITIALIZED
+                      : motor_stop(motor);
+
+        service->watchdog_stop_results[axis - 1U] = ret;
+        if (ret != MOTOR_OK && first_error == HOST_SERVICE_OK) {
+            first_error = ret;
+        }
+    }
+
+    return first_error;
+}
+
 static bool command_is_safety(uint8_t command)
 {
     return command == HOST_PROTOCOL_CMD_STOP ||
@@ -100,6 +151,7 @@ int host_service_init(
     service->status_period_ms = HOST_SERVICE_STATUS_PERIOD_MS;
     service->next_status_ms = now_ms + service->status_period_ms;
     service->next_status_sequence = 0U;
+    reset_watchdog_stop_results(service);
     service->last_error = HOST_SERVICE_OK;
     service->initialized = true;
     return HOST_SERVICE_OK;
@@ -170,12 +222,18 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
         return HOST_SERVICE_ERR_NOT_INITIALIZED;
     }
 
-    /* 看门狗状态在任务上下文周期性推进；安全停机由后续安全服务阶段接管。 */
+    /* 看门狗状态在任务上下文推进，锁存后立即执行一次逐轴安全停机。 */
     {
         int ret = host_watchdog_poll(&service->watchdog, now_ms);
         if (ret < HOST_WATCHDOG_OK) {
             remember_error(service, ret);
             first_error = ret;
+        }
+        ret = perform_watchdog_safety_stop(service);
+        if (ret != HOST_SERVICE_OK) {
+            /* 安全停机是逐轴尽力而为；单轴失败记录诊断，但不能阻断
+             * 其余协议请求和其他轴的保护动作。 */
+            remember_error(service, ret);
         }
     }
 
@@ -205,6 +263,23 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
                 }
                 continue;
             }
+
+            /* host_dispatch 也可能在处理请求时发现超时；这里补做一次
+             * 锁存保护动作，确保不会依赖下一次 service_process。 */
+            ret = perform_watchdog_safety_stop(service);
+            if (ret != HOST_SERVICE_OK) {
+                /* 安全停机是逐轴尽力而为；单轴失败记录诊断，但不能阻断
+                 * 其余协议请求和其他轴的保护动作。 */
+                remember_error(service, ret);
+            }
+
+            /* CLEAR_WATCHDOG 成功后才允许下一次锁存重新执行保护动作。
+             * 仅收到普通 HEARTBEAT 不会清除锁存，也不会重置该记录。 */
+            if (request.command == HOST_PROTOCOL_CMD_CLEAR_WATCHDOG &&
+                !host_watchdog_is_latched(&service->watchdog)) {
+                reset_watchdog_stop_results(service);
+            }
+
             if (has_response) {
                 ret = enqueue_response(service, &response);
                 if (ret != HOST_TRANSPORT_OK) {

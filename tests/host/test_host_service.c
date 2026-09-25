@@ -4,27 +4,135 @@
 
 #include "host_protocol.h"
 #include "host_service.h"
+#include "test_support.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
-        fprintf(stderr, "FAIL %s:%d: %s\\n", __FILE__, __LINE__, #expr); \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
         return 1; \
     } \
 } while (0)
 
-static int feed_request(struct host_service *service,
-                        uint16_t sequence,
-                        uint8_t command,
-                        uint8_t axis,
-                        uint32_t now_ms)
+struct fake_motor {
+    struct motor_base base;
+    unsigned init_calls;
+    unsigned stop_calls;
+    unsigned enable_calls;
+    unsigned move_relative_calls;
+    int stop_result;
+    int enable_result;
+    int move_relative_result;
+};
+
+static struct fake_motor *fake_motor_from_base(struct motor_base *base)
+{
+    return (struct fake_motor *)base;
+}
+
+static int fake_motor_init(struct motor_base *base)
+{
+    fake_motor_from_base(base)->init_calls++;
+    return MOTOR_OK;
+}
+
+static int fake_motor_deinit(struct motor_base *base)
+{
+    (void)base;
+    return MOTOR_OK;
+}
+
+static int fake_motor_enable(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_motor_from_base(base);
+    motor->enable_calls++;
+    return motor->enable_result;
+}
+
+static int fake_motor_disable(struct motor_base *base)
+{
+    (void)base;
+    return MOTOR_OK;
+}
+
+static int fake_motor_stop(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_motor_from_base(base);
+    motor->stop_calls++;
+    return motor->stop_result;
+}
+
+static int fake_motor_move_relative(struct motor_base *base, int64_t position)
+{
+    struct fake_motor *motor = fake_motor_from_base(base);
+    (void)position;
+    motor->move_relative_calls++;
+    return motor->move_relative_result;
+}
+
+static const struct motor_ops fake_motor_ops = {
+    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP,
+    .init = fake_motor_init,
+    .deinit = fake_motor_deinit,
+    .enable = fake_motor_enable,
+    .disable = fake_motor_disable,
+    .stop = fake_motor_stop,
+};
+
+static const struct motor_motion_ops fake_motor_motion_ops = {
+    .capability_mask = MOTOR_CAP_MOVE_RELATIVE,
+    .move_relative = fake_motor_move_relative,
+};
+
+static int fake_motor_setup(struct fake_motor *motor, const char *name)
+{
+    int ret;
+
+    memset(motor, 0, sizeof(*motor));
+    motor->stop_result = MOTOR_OK;
+    motor->enable_result = MOTOR_OK;
+    motor->move_relative_result = MOTOR_OK;
+
+    ret = motor_base_init(&motor->base, name, &fake_motor_ops,
+                          &fake_motor_motion_ops, NULL, NULL);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    return motor_init(&motor->base);
+}
+
+static int fake_motor_cleanup(struct fake_motor *motor)
+{
+    if (motor->base.is_constructed) {
+        return motor_deinit(&motor->base);
+    }
+    return MOTOR_OK;
+}
+
+static int feed_request_payload(struct host_service *service,
+                               uint16_t sequence,
+                               uint8_t command,
+                               uint8_t axis,
+                               const uint8_t *payload,
+                               uint16_t payload_length,
+                               uint32_t now_ms)
 {
     struct host_protocol_frame request;
     uint8_t encoded[HOST_PROTOCOL_MAX_FRAME_SIZE];
     size_t length = 0U;
     int ret;
 
+    if (payload_length > HOST_PROTOCOL_MAX_PAYLOAD ||
+        (payload == NULL && payload_length != 0U)) {
+        return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
+    }
+
     host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, sequence,
                              command, axis);
+    request.payload_length = payload_length;
+    if (payload_length != 0U) {
+        memcpy(request.payload, payload, payload_length);
+    }
+
     ret = host_protocol_encode(&request, encoded, sizeof(encoded), &length);
     if (ret != HOST_PROTOCOL_OK) {
         return ret;
@@ -34,6 +142,33 @@ static int feed_request(struct host_service *service,
         return ret;
     }
     return host_service_process(service, now_ms);
+}
+
+static int feed_request(struct host_service *service,
+                        uint16_t sequence,
+                        uint8_t command,
+                        uint8_t axis,
+                        uint32_t now_ms)
+{
+    return feed_request_payload(service, sequence, command, axis, NULL, 0U,
+                                now_ms);
+}
+
+static int feed_move_relative(struct host_service *service,
+                              uint16_t sequence,
+                              uint8_t axis,
+                              int64_t position,
+                              uint32_t now_ms)
+{
+    uint8_t payload[8];
+
+    if (host_protocol_payload_write_i64(payload, sizeof(payload), 0U,
+                                        position) != HOST_PROTOCOL_OK) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+    return feed_request_payload(service, sequence,
+                                HOST_PROTOCOL_CMD_MOVE_RELATIVE, axis,
+                                payload, sizeof(payload), now_ms);
 }
 
 static int pop_frame(struct host_service *service,
@@ -57,7 +192,51 @@ static int read_result(const struct host_protocol_frame *frame,
                                           frame->payload_length, 0U, result);
 }
 
-int main(void)
+static int expect_response(struct host_service *service,
+                           uint16_t sequence,
+                           uint8_t command,
+                           uint8_t axis,
+                           uint16_t expected_result)
+{
+    struct host_protocol_frame frame;
+    uint16_t result = UINT16_C(0xFFFF);
+
+    if (pop_frame(service, &frame) != HOST_PROTOCOL_OK ||
+        frame.type != HOST_PROTOCOL_TYPE_RESPONSE ||
+        frame.sequence != sequence || frame.command != command ||
+        frame.axis != axis || read_result(&frame, &result) != HOST_PROTOCOL_OK ||
+        result != expected_result) {
+        return 1;
+    }
+    return 0;
+}
+
+static int expect_no_tx(struct host_service *service)
+{
+    struct host_protocol_frame frame;
+
+    (void)frame;
+    return pop_frame(service, &frame) == HOST_TRANSPORT_ERR_TX_EMPTY ? 0 : 1;
+}
+
+static int drain_status_frames(struct host_service *service,
+                               unsigned expected_count)
+{
+    struct host_protocol_frame frame;
+    unsigned count;
+
+    for (count = 0U; count < expected_count; ++count) {
+        if (pop_frame(service, &frame) != HOST_PROTOCOL_OK ||
+            frame.type != HOST_PROTOCOL_TYPE_STATUS ||
+            frame.command != HOST_PROTOCOL_CMD_GET_STATUS ||
+            frame.payload_length != 40U) {
+            return 1;
+        }
+    }
+    return expect_no_tx(service);
+}
+
+static int test_existing_service_protocol_flow(void)
 {
     struct host_service service = {0};
     struct host_protocol_frame frame;
@@ -115,16 +294,11 @@ int main(void)
     CHECK(pop_frame(&service, &frame) == HOST_TRANSPORT_ERR_TX_EMPTY);
 
     /* 看门狗超时后锁存；普通心跳只恢复租约，不自动解锁。 */
-    CHECK(host_service_process(&service, 1000U) == HOST_SERVICE_OK);
     CHECK(host_watchdog_is_latched(&service.watchdog));
-    for (status_count = 0U; status_count < 3U; ++status_count) {
-        CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
-        CHECK(frame.type == HOST_PROTOCOL_TYPE_STATUS);
-    }
     CHECK(feed_request(&service, 3U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
                        1001U) == HOST_SERVICE_OK);
     CHECK(host_watchdog_is_latched(&service.watchdog));
-    CHECK(pop_frame(&service, &frame) == HOST_TRANSPORT_ERR_TX_EMPTY);
+    CHECK(drain_status_frames(&service, 3U) == 0);
 
     CHECK(feed_request(&service, 4U, HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
                        1002U) == HOST_SERVICE_OK);
@@ -133,7 +307,121 @@ int main(void)
     CHECK(read_result(&frame, &result) == HOST_PROTOCOL_OK);
     CHECK(result == HOST_PROTOCOL_RESULT_OK);
     CHECK(!host_watchdog_is_latched(&service.watchdog));
+    return 0;
+}
 
-    printf("host_service tests passed\\n");
+static int test_watchdog_safety_stop_is_per_axis_and_retriggerable(void)
+{
+    struct fake_motor axis1;
+    struct fake_motor axis3;
+    struct host_service service = {0};
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    int ret;
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "fake-axis-1") == MOTOR_OK);
+    CHECK(fake_motor_setup(&axis3, "fake-axis-3") == MOTOR_OK);
+    axis3.stop_result = MOTOR_ERR_IO;
+
+    axes[0] = &axis1.base;
+    axes[1] = NULL;
+    axes[2] = &axis3.base;
+    CHECK(host_service_init(&service, axes, 0U) == HOST_SERVICE_OK);
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    /* 超时必须逐轴调用 motor_stop；NULL 轴记录为未初始化，不能短路后续轴。 */
+    ret = host_service_process(&service, 500U);
+    CHECK(ret == HOST_SERVICE_OK);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(service.watchdog_stop_attempted);
+    CHECK(axis1.stop_calls == 1U);
+    CHECK(axis3.stop_calls == 1U);
+    CHECK(service.watchdog_stop_results[0] == MOTOR_OK);
+    CHECK(service.watchdog_stop_results[1] == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(service.watchdog_stop_results[2] == MOTOR_ERR_IO);
+    CHECK(host_service_last_error(&service) == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(drain_status_frames(&service, 3U) == 0);
+
+    /* 普通 HEARTBEAT 只续租；锁存期间不得重复执行安全停机。 */
+    CHECK(feed_request(&service, 2U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 501U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(axis1.stop_calls == 1U);
+    CHECK(axis3.stop_calls == 1U);
+
+    /* CLEAR_WATCHDOG 仅解除锁存并清理“一次性停机”门闩。 */
+    CHECK(feed_request(&service, 3U, HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
+                       502U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 3U, HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(host_watchdog_is_ready(&service.watchdog));
+    CHECK(!service.watchdog_stop_attempted);
+
+    /* 清除后再次失联，必须允许下一轮安全停机。 */
+    CHECK(host_service_process(&service, 1001U) == HOST_SERVICE_OK);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(axis1.stop_calls == 2U);
+    CHECK(axis3.stop_calls == 2U);
+    CHECK(service.watchdog_stop_results[0] == MOTOR_OK);
+    CHECK(service.watchdog_stop_results[1] == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(service.watchdog_stop_results[2] == MOTOR_ERR_IO);
+    CHECK(drain_status_frames(&service, 3U) == 0);
+
+    CHECK(fake_motor_cleanup(&axis3) == MOTOR_OK);
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_watchdog_stop_does_not_enable_or_resume_motion(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "fake-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(host_service_init(&service, axes, 0U) == HOST_SERVICE_OK);
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(feed_request(&service, 2U, HOST_PROTOCOL_CMD_ENABLE, 1U, 10U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 2U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(feed_move_relative(&service, 3U, 1U, 100, 20U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 3U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(axis1.enable_calls == 1U);
+    CHECK(axis1.move_relative_calls == 1U);
+    CHECK(axis1.base.commanded_enabled);
+    CHECK(axis1.base.motion_requested);
+
+    /* 安全停机只停止，不自动 ENABLE、不重发运动，也不自动恢复旧运动。 */
+    CHECK(host_service_process(&service, 500U) == HOST_SERVICE_OK);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(axis1.stop_calls == 1U);
+    CHECK(axis1.enable_calls == 1U);
+    CHECK(axis1.move_relative_calls == 1U);
+    CHECK(axis1.base.commanded_enabled);
+    CHECK(!axis1.base.motion_requested);
+    CHECK(drain_status_frames(&service, 3U) == 0);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+int main(void)
+{
+    CHECK(test_existing_service_protocol_flow() == 0);
+    CHECK(test_watchdog_safety_stop_is_per_axis_and_retriggerable() == 0);
+    CHECK(test_watchdog_stop_does_not_enable_or_resume_motion() == 0);
+    puts("host_service tests passed");
     return 0;
 }

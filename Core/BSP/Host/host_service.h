@@ -41,6 +41,10 @@ struct host_service {
     uint32_t status_period_ms;
     uint32_t next_status_ms;
     uint16_t next_status_sequence;
+
+    /* 看门狗锁存后的安全停机只执行一次；结果按轴保留供诊断和测试读取。 */
+    bool watchdog_stop_attempted;
+    int watchdog_stop_results[HOST_DISPATCH_AXIS_COUNT];
     int last_error;
 };
 
