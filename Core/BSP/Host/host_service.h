@@ -1,0 +1,85 @@
+#ifndef HOST_SERVICE_H
+#define HOST_SERVICE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "host_dispatch.h"
+#include "host_transport.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HOST_SERVICE_STATUS_PERIOD_MS UINT32_C(500)
+#define HOST_SERVICE_WATCHDOG_TIMEOUT_MS UINT32_C(500)
+
+#define HOST_SERVICE_OK 0
+#define HOST_SERVICE_STATUS_DROPPED 1
+#define HOST_SERVICE_ERR_INVALID_ARGUMENT (-1)
+#define HOST_SERVICE_ERR_NOT_INITIALIZED (-2)
+#define HOST_SERVICE_ERR_ALREADY_INITIALIZED (-3)
+
+/*
+ * Host service 是 USART1 协议任务使用的纯业务编排对象：
+ *
+ *   字节流 -> host_transport -> 本对象 -> host_dispatch -> 电机公共 API
+ *
+ * 本对象不拥有 axes 中的电机对象，也不访问 UART、DMA 或 FreeRTOS。
+ * 初始化对象必须是静态存储对象，或由调用者先以 {0} 清零；活动对象不得
+ * 通过再次 init 覆盖。所有函数都应在同一个任务上下文中调用，ISR 只能把
+ * 收到的字节交接给 host_service_feed_rx() 的上层任务。
+ */
+struct host_service {
+    bool initialized;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    struct host_watchdog watchdog;
+    struct host_dispatch dispatch;
+    struct host_transport transport;
+
+    uint32_t status_period_ms;
+    uint32_t next_status_ms;
+    uint16_t next_status_sequence;
+    int last_error;
+};
+
+/* 使用协议固定的 500 ms 状态周期和 500 ms 看门狗租约初始化服务。 */
+int host_service_init(
+    struct host_service *service,
+    struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT],
+    uint32_t now_ms);
+
+/* 将 USART1 任务收到的任意字节流交给固定容量传输层。 */
+int host_service_feed_rx(
+    struct host_service *service,
+    const uint8_t *data,
+    size_t length);
+
+/*
+ * 在任务上下文中处理所有已经完成的请求，并在到期时生成三轴状态上报。
+ * HEARTBEAT 不生成响应；普通响应进入高优先级发送队列，状态帧进入低
+ * 优先级状态队列。函数不会等待 UART，也不会直接从 ISR 调用电机接口。
+ */
+int host_service_process(struct host_service *service, uint32_t now_ms);
+
+/* 立即生成一次轴 1、2、3 的 type=0x82 状态帧。 */
+int host_service_publish_status(
+    struct host_service *service,
+    uint32_t now_ms);
+
+/* 取出一帧完整、已编码的发送数据；返回值沿用 host_transport。 */
+int host_service_pop_tx_bytes(
+    struct host_service *service,
+    uint8_t *buffer,
+    size_t capacity,
+    size_t *length);
+
+/* 读取最近一次服务错误；成功处理后保持为 HOST_SERVICE_OK。 */
+int host_service_last_error(const struct host_service *service);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HOST_SERVICE_H */
