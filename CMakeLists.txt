@@ -57,6 +57,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_protocol.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_transport.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_transport_stm32.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_runtime.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_watchdog.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_status_reporter.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_dispatch.c

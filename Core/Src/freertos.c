@@ -26,6 +26,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "motors.h"
+#include "host_runtime.h"
+#include "usart.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -45,7 +47,8 @@
 
 /* Private variables ---------------------------------------------------------*/
 /* USER CODE BEGIN Variables */
-
+static struct host_runtime s_host_runtime;
+osThreadId_t hostTaskHandle;
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -55,12 +58,19 @@ const osThreadAttr_t defaultTask_attributes = {
   .priority = (osPriority_t) osPriorityNormal,
 };
 
+static const osThreadAttr_t hostTask_attributes = {
+  .name = "hostMotorTask",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityAboveNormal,
+};
+
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void *argument);
+void StartHostTask(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -83,9 +93,23 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-  /* Board 层负责 RS485、Modbus 和三个电机的统一初始化。 */
+  /* Board 层统一初始化 RS485、Modbus 和三台电机。 */
   if (motors_board_init() != MOTOR_OK) {
     Error_Handler();
+  }
+
+  {
+    struct motor_base *host_axes[HOST_DISPATCH_AXIS_COUNT] = {
+      g_motor_stepper_1,
+      g_motor_stepper_2,
+      g_motor_era
+    };
+
+    /* USART1 主机链路在调度器启动前完成绑定并启动 DMA+IDLE 接收。 */
+    if (host_runtime_init(&s_host_runtime, &huart1, host_axes, HAL_GetTick()) !=
+        HOST_RUNTIME_OK) {
+      Error_Handler();
+    }
   }
   /* USER CODE END Init */
 
@@ -108,6 +132,14 @@ void MX_FREERTOS_Init(void) {
   /* Create the thread(s) */
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
+
+  /* creation of hostMotorTask */
+  hostTaskHandle = osThreadNew(StartHostTask, NULL, &hostTask_attributes);
+  if (hostTaskHandle == NULL) {
+    /* 调度器尚未启动，当前任务尚未运行，可以安全释放主机运行时。 */
+    (void)host_runtime_deinit(&s_host_runtime);
+    Error_Handler();
+  }
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
@@ -135,6 +167,16 @@ void StartDefaultTask(void *argument)
     osDelay(1);
   }
   /* USER CODE END StartDefaultTask */
+}
+
+void StartHostTask(void *argument)
+{
+  (void)argument;
+
+  for (;;) {
+    (void)host_runtime_poll(&s_host_runtime, HAL_GetTick());
+    osDelay(1);
+  }
 }
 
 /* Private application code --------------------------------------------------*/
