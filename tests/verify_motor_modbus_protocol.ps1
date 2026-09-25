@@ -421,9 +421,19 @@ Assert-True ($syncTriggerBody -match 'group_id\s*<<\s*8' -and
 Assert-True ($syncTriggerBody -match 'stepper_sync_require_position_mode') `
     '同步定位触发前校验设备处于位置模式'
 
-$modeReadBody = Get-CFunctionBody $stepperSource 'stepper_get_current_mode'
-Assert-True ($modeReadBody -match '(?s)stepper_read\(self,\s*PMC_REG_MODE.*?if\s*\(ret\s*==\s*MOTOR_OK\)\s*\{\s*self->cached_mode') `
-    '读取模式失败时不会更新模式缓存或有效位'
+$modeReadBody = Get-CFunctionBody $stepperSource 'stepper_read_mode'
+$modeRefreshBody = Get-CFunctionBody $stepperSource 'stepper_refresh_mode'
+$modeGetBody = Get-CFunctionBody $stepperSource 'stepper_get_current_mode'
+Assert-True ($modeReadBody -match 'stepper_read\(self,\s*PMC_REG_MODE' -and
+             $modeReadBody -match 'if\s*\(ret\s*!=\s*MOTOR_OK\)' -and
+             $modeReadBody -notmatch 'cached_mode|MOTOR_CACHE_VALID_MODE') `
+    '底层模式读取失败时不更新模式缓存或有效位'
+Assert-True ($modeRefreshBody -match '(?s)stepper_read_mode\(self,\s*&current_mode\).*?if\s*\(ret\s*!=\s*MOTOR_OK\)\s*\{\s*return ret;\s*\}.*?self->cached_mode\s*=.*?self->cache_valid_fields\s*\|=\s*MOTOR_CACHE_VALID_MODE') `
+    '模式刷新仅在读取成功后更新缓存和有效位'
+Assert-True ($modeGetBody -match 'MOTOR_CACHE_VALID_MODE' -and
+             $modeGetBody -match 'stepper_refresh_mode\(self,\s*mode\)' -and
+             $modeGetBody -notmatch 'stepper_read\s*\(') `
+    '当前模式读取通过缓存或独立刷新路径，不把缓存逻辑重复塞入读取函数'
 $homeStartBody = Get-CFunctionBody $stepperSource 'stepper_home_start'
 Assert-True ($homeStartBody -match 'MOTOR_ERR_NOT_IMPLEMENTED' -and
              $homeStartBody -notmatch 'stepper_write\s*\(') `
