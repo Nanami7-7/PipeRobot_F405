@@ -310,6 +310,36 @@ static int test_existing_service_protocol_flow(void)
     return 0;
 }
 
+
+static int test_service_rejects_invalid_and_uninitialized_axes(void)
+{
+    struct host_service service = {0};
+    struct host_protocol_frame frame;
+    uint16_t result;
+
+    CHECK(host_service_init(&service, NULL, 0U) == HOST_SERVICE_OK);
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    /* 轴 1 未初始化；服务必须返回业务错误而不是调用不存在的电机。 */
+    CHECK(feed_request(&service, 2U, HOST_PROTOCOL_CMD_ENABLE, 1U, 10U) ==
+          HOST_SERVICE_OK);
+    CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
+    CHECK(frame.type == HOST_PROTOCOL_TYPE_RESPONSE);
+    CHECK(frame.sequence == 2U);
+    CHECK(frame.command == HOST_PROTOCOL_CMD_ENABLE);
+    CHECK(frame.axis == 1U);
+    CHECK(read_result(&frame, &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_NOT_INITIALIZED);
+
+    /* 非法轴在协议校验层被拒绝，不进入业务分发，也不生成响应帧。 */
+    CHECK(feed_request(&service, 3U, HOST_PROTOCOL_CMD_ENABLE, 4U, 20U) ==
+          HOST_PROTOCOL_ERR_INVALID_AXIS);
+    CHECK(expect_no_tx(&service) == 0);
+    return 0;
+}
+
 static int test_watchdog_safety_stop_is_per_axis_and_retriggerable(void)
 {
     struct fake_motor axis1;
@@ -420,6 +450,7 @@ static int test_watchdog_stop_does_not_enable_or_resume_motion(void)
 int main(void)
 {
     CHECK(test_existing_service_protocol_flow() == 0);
+    CHECK(test_service_rejects_invalid_and_uninitialized_axes() == 0);
     CHECK(test_watchdog_safety_stop_is_per_axis_and_retriggerable() == 0);
     CHECK(test_watchdog_stop_does_not_enable_or_resume_motion() == 0);
     puts("host_service tests passed");

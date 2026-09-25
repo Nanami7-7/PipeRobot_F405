@@ -103,6 +103,7 @@ add_executable(test_host_dispatch
     test_host_dispatch.c
     fake_freertos.c
     "${REPO_ROOT}/Core/BSP/Host/host_dispatch.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_job.c"
     "${REPO_ROOT}/Core/BSP/Host/host_protocol.c"
     "${REPO_ROOT}/Core/BSP/Host/host_watchdog.c"
     "${REPO_ROOT}/Core/BSP/Host/host_status_reporter.c"
@@ -118,6 +119,7 @@ add_executable(test_host_service
     fake_freertos.c
     "${REPO_ROOT}/Core/BSP/Host/host_service.c"
     "${REPO_ROOT}/Core/BSP/Host/host_dispatch.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_job.c"
     "${REPO_ROOT}/Core/BSP/Host/host_protocol.c"
     "${REPO_ROOT}/Core/BSP/Host/host_transport.c"
     "${REPO_ROOT}/Core/BSP/Host/host_watchdog.c"

@@ -30,9 +30,13 @@ struct fake_motor {
     unsigned mode_get_calls;
     unsigned mode_set_calls;
     unsigned status_get_calls;
+    unsigned encoder_get_calls;
     bool invalid_mode_readback;
+    int stop_result;
+    int encoder_result;
     int64_t last_position;
     int32_t last_velocity;
+    int64_t encoder_position;
 };
 
 static struct fake_motor *s_fake_motors[3];
@@ -86,7 +90,7 @@ static int fake_stop(struct motor_base *base)
         return MOTOR_ERR_INVALID;
     }
     ++motor->stop_calls;
-    return MOTOR_OK;
+    return motor->stop_result;
 }
 
 static int fake_move_relative(struct motor_base *base, int64_t position)
@@ -165,6 +169,19 @@ static int fake_get_mode(struct motor_base *base, uint32_t *mode)
     return MOTOR_OK;
 }
 
+static int fake_get_encoder_position(struct motor_base *base, int64_t *position)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL || position == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->encoder_get_calls;
+    if (motor->encoder_result == MOTOR_OK) {
+        *position = motor->encoder_position;
+    }
+    return motor->encoder_result;
+}
+
 static const struct motor_ops s_motor_ops = {
     .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP,
     .init = fake_init,
@@ -189,9 +206,9 @@ static const struct motor_motion_ops s_motion_ops = {
 };
 
 static const struct motor_feedback_ops s_feedback_ops = {
-    .capability_mask = MOTOR_CAP_GET_STATUS,
+    .capability_mask = MOTOR_CAP_GET_STATUS | MOTOR_CAP_GET_ENCODER_POSITION,
     .get_position = NULL,
-    .get_encoder_position = NULL,
+    .get_encoder_position = fake_get_encoder_position,
     .get_velocity = NULL,
     .get_current = NULL,
     .get_temperature = NULL,
@@ -215,6 +232,9 @@ static int fake_motor_start(struct fake_motor *motor, unsigned index)
 
     memset(motor, 0, sizeof(*motor));
     motor->mode = HOST_PROTOCOL_MODE_POSITION;
+    motor->stop_result = MOTOR_OK;
+    motor->encoder_result = MOTOR_ERR_NOT_IMPLEMENTED;
+    motor->encoder_position = INT64_C(4321);
     (void)snprintf(name, sizeof(name), "fake-%u", index + 1U);
     s_fake_motors[index] = motor;
     ret = motor_base_init(&motor->base, name, &s_motor_ops, &s_motion_ops,
@@ -266,6 +286,172 @@ static int response_result(const struct host_protocol_frame *response,
         return 0;
     }
     return result == expected;
+}
+
+
+static int test_job_execute_contracts(void)
+{
+    struct fake_motor motors[3];
+    struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT];
+    struct host_motor_job job;
+    struct host_motor_completion completion;
+    unsigned before;
+    int ret;
+
+    fake_freertos_reset();
+    fake_motor_reset_all();
+    CHECK(fake_motor_start(&motors[0], 0U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[1], 1U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[2], 2U) == MOTOR_OK);
+    axes[0] = &motors[0].base;
+    axes[1] = &motors[1].base;
+    axes[2] = &motors[2].base;
+
+    CHECK(host_watchdog_init(&watchdog, 0U, 500U) == HOST_WATCHDOG_OK);
+    host_dispatch_init(&dispatch, axes, &watchdog);
+
+    /* prepare 只生成 Job/即时 Completion，不得触碰 fake motor。 */
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 1U,
+                             HOST_PROTOCOL_CMD_HEARTBEAT, 0U);
+    CHECK(host_dispatch_prepare(&dispatch, &request, 0U, &job, &completion,
+                                &needs_execution) == HOST_PROTOCOL_OK);
+    CHECK(!needs_execution && !completion.response_required);
+    CHECK(motors[0].enable_calls == 0U);
+    CHECK(host_dispatch_complete(&completion, &response, &has_response) ==
+          HOST_PROTOCOL_OK);
+    CHECK(!has_response);
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 2U,
+                             HOST_PROTOCOL_CMD_ENABLE, 1U);
+    before = motors[0].enable_calls;
+    CHECK(host_dispatch_prepare(&dispatch, &request, 1U, &job, &completion,
+                                &needs_execution) == HOST_PROTOCOL_OK);
+    CHECK(needs_execution);
+    CHECK(motors[0].enable_calls == before);
+    CHECK(job.valid && job.operation == HOST_MOTOR_JOB_ENABLE);
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_OK);
+    CHECK(motors[0].enable_calls == before + 1U);
+    CHECK(completion.valid);
+    CHECK(completion.sequence == 2U && completion.command ==
+          HOST_PROTOCOL_CMD_ENABLE && completion.axis == 1U);
+    CHECK(completion.motor_result == MOTOR_OK);
+    CHECK(host_dispatch_complete(&completion, &response, &has_response) ==
+          HOST_PROTOCOL_OK);
+    CHECK(has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+
+    /* 绝对位置 0 必须在执行层被拒绝且不能触发驱动调用。当前实现返回
+     * MOTOR_ERR_INVALID；这里按已确认协议契约锁定 MOTOR_ERR_RANGE，运行
+     * 该测试可以直接暴露生产实现尚未收敛的缺口。 */
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_MOVE_ABSOLUTE;
+    job.command = HOST_PROTOCOL_CMD_MOVE_ABSOLUTE;
+    job.axis = 1U;
+    job.argument.position = 0;
+    before = motors[0].absolute_calls;
+    ret = host_motor_job_execute(&job, axes, &completion);
+    CHECK(ret == MOTOR_ERR_RANGE);
+    CHECK(completion.motor_result == MOTOR_ERR_RANGE);
+    CHECK(motors[0].absolute_calls == before);
+
+    /* 非法轴和未初始化轴都不得调用任何 fake motor；执行层区分
+     * 非法轴和合法但未初始化的轴。 */
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_ENABLE;
+    job.command = HOST_PROTOCOL_CMD_ENABLE;
+    job.axis = 0U;
+    before = motors[0].enable_calls + motors[1].enable_calls +
+             motors[2].enable_calls;
+    ret = host_motor_job_execute(&job, axes, &completion);
+    CHECK(ret == MOTOR_ERR_INVALID);
+    CHECK(motors[0].enable_calls + motors[1].enable_calls +
+          motors[2].enable_calls == before);
+
+    axes[1] = NULL;
+    job.axis = 2U;
+    ret = host_motor_job_execute(&job, axes, &completion);
+    CHECK(ret == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(motors[0].enable_calls + motors[1].enable_calls +
+          motors[2].enable_calls == before);
+
+    /* GET_STATUS 主状态成功但编码器读取失败时，编码器字段必须无效，
+     * 不能把错误伪装成位置 0，也不能让主状态失败。 */
+    axes[1] = &motors[1].base;
+    motors[0].encoder_result = MOTOR_ERR_IO;
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_GET_STATUS;
+    job.command = HOST_PROTOCOL_CMD_GET_STATUS;
+    job.axis = 1U;
+    ret = host_motor_job_execute(&job, axes, &completion);
+    CHECK(ret == MOTOR_OK);
+    CHECK(completion.status_valid);
+    CHECK(!completion.encoder_position_valid);
+    CHECK(completion.encoder_position == 0);
+    CHECK(motors[0].encoder_get_calls == 1U);
+
+    /* SET_MODE 必须写入后再次读回，并以读回值作为 completion。 */
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_SET_MODE;
+    job.command = HOST_PROTOCOL_CMD_SET_MODE;
+    job.axis = 1U;
+    job.argument.mode = HOST_PROTOCOL_MODE_PV;
+    before = motors[0].mode_get_calls;
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_OK);
+    CHECK(motors[0].mode_set_calls == 1U);
+    CHECK(motors[0].mode_get_calls == before + 1U);
+    CHECK(completion.mode_valid && completion.mode == HOST_PROTOCOL_MODE_PV);
+
+    /* STOP_ALL 的 execute 结果保留逐轴内部错误；整体协议聚合需要
+     * host_dispatch_complete()，但该函数当前尚未实现。 */
+    motors[1].stop_result = MOTOR_ERR_IO;
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_STOP_ALL;
+    job.command = HOST_PROTOCOL_CMD_STOP_ALL;
+    job.axis = 0U;
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_ERR_IO);
+    CHECK(completion.stop_results[0] == MOTOR_OK);
+    CHECK(completion.stop_results[1] == MOTOR_ERR_IO);
+    CHECK(completion.stop_results[2] == MOTOR_OK);
+    return 0;
+}
+
+static int test_completion_reinitialization(void)
+{
+    struct host_motor_completion completion;
+
+    memset(&completion, 0xA5, sizeof(completion));
+    completion.valid = true;
+    completion.response_required = false;
+    completion.protocol_result_valid = true;
+    completion.protocol_result = HOST_PROTOCOL_RESULT_OK;
+    completion.watchdog_state_valid = true;
+    completion.watchdog_latched = true;
+    completion.stop_results[0] = MOTOR_OK;
+    host_motor_completion_init(&completion);
+
+    CHECK(!completion.valid);
+    CHECK(completion.response_required);
+    CHECK(!completion.protocol_result_valid);
+    CHECK(completion.protocol_result == 0U);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(!completion.watchdog_state_valid && !completion.watchdog_latched);
+    CHECK(completion.stop_results[0] == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(completion.stop_results[1] == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(completion.stop_results[2] == MOTOR_ERR_NOT_INITIALIZED);
+
+    completion.valid = true;
+    completion.response_required = false;
+    completion.protocol_result = HOST_PROTOCOL_RESULT_UNKNOWN_COMMAND;
+    host_motor_completion_init(&completion);
+    CHECK(!completion.valid && completion.response_required);
+    CHECK(completion.protocol_result == 0U);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_INITIALIZED);
+    return 0;
 }
 
 static int test_dispatch_commands_and_mode(void)
@@ -368,6 +554,7 @@ static int test_capability_contracts(void)
     struct host_watchdog watchdog;
     struct host_protocol_frame request;
     struct host_protocol_frame response;
+    struct host_motor_completion completion;
     bool has_response;
     uint16_t result;
     unsigned before;
@@ -512,11 +699,22 @@ static int test_capability_contracts(void)
     for (i = 0U; i < HOST_DISPATCH_AXIS_COUNT; ++i) {
         motors[i].base.capabilities = original_caps[i];
     }
-    before = motors[0].stop_calls;
-    motors[1].base.capabilities &= ~MOTOR_CAP_STOP;
-    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_STOP_ALL, 0U, 13U,
-                           130U, &response, &has_response);
-    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+
+    /* Complete 只聚合 execute 已写入的逐轴结果，不调用任何 fake motor。 */
+    host_motor_completion_init(&completion);
+    completion.valid = true;
+    completion.response_required = true;
+    completion.operation = HOST_MOTOR_JOB_STOP_ALL;
+    completion.sequence = 13U;
+    completion.command = HOST_PROTOCOL_CMD_STOP_ALL;
+    completion.axis = 0U;
+    completion.stop_results[0] = MOTOR_OK;
+    completion.stop_results[1] = MOTOR_ERR_NOT_IMPLEMENTED;
+    completion.stop_results[2] = MOTOR_OK;
+    before = motors[0].stop_calls + motors[1].stop_calls + motors[2].stop_calls;
+    CHECK(host_dispatch_complete(&completion, &response, &has_response) ==
+          HOST_PROTOCOL_OK);
+    CHECK(has_response);
     CHECK(host_protocol_payload_read_u16(response.payload,
                                          response.payload_length, 0U,
                                          &result) == HOST_PROTOCOL_OK);
@@ -533,8 +731,8 @@ static int test_capability_contracts(void)
                                          response.payload_length, 6U,
                                          &result) == HOST_PROTOCOL_OK);
     CHECK(result == HOST_PROTOCOL_RESULT_OK);
-    CHECK(motors[0].stop_calls == before + 1U);
-    CHECK(motors[1].stop_calls == 0U && motors[2].stop_calls == 1U);
+    CHECK(motors[0].stop_calls + motors[1].stop_calls + motors[2].stop_calls ==
+          before);
     return 0;
 }
 
@@ -613,6 +811,8 @@ static int test_watchdog_latch_stop_all_and_unknown(void)
 
 int main(void)
 {
+    CHECK(test_job_execute_contracts() == 0);
+    CHECK(test_completion_reinitialization() == 0);
     CHECK(test_dispatch_commands_and_mode() == 0);
     CHECK(test_capability_contracts() == 0);
     CHECK(test_watchdog_latch_stop_all_and_unknown() == 0);

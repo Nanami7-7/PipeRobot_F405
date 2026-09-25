@@ -1,9 +1,10 @@
 /**
  * @file    host_dispatch.h
- * @brief   上位机电机控制命令的业务分发层。
+ * @brief   上位机电机控制命令的准备、执行编排与响应完成层。
  *
- * 本模块只负责把已经通过 host_protocol 校验的请求转换为电机公共 API
- * 调用和协议响应。它不访问 UART、DMA、Modbus 或 FreeRTOS 队列。
+ * 本模块只负责协议帧、公共电机语义和 Job/Completion 之间的转换；不访问
+ * UART、DMA、Modbus 或 FreeRTOS 队列。实际电机 API 调用统一由
+ * host_motor_job 执行器完成。
  */
 #ifndef HOST_DISPATCH_H
 #define HOST_DISPATCH_H
@@ -11,6 +12,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "host_motor_job.h"
 #include "host_protocol.h"
 #include "host_watchdog.h"
 #include "motor_base.h"
@@ -62,13 +64,31 @@ void host_dispatch_init(
     struct host_watchdog *watchdog);
 
 /*
- * 处理一个已经收到的完整协议帧。
- *
- * 返回值是 host_protocol 层错误码：帧格式不合法时返回负值，调用者不应
- * 生成业务响应。合法请求的业务失败通过 response.payload[result] 返回，
- * 此时本函数仍返回 HOST_PROTOCOL_OK。
- *
- * HEARTBEAT 是单向请求，成功或失败都不会生成响应，has_response 为 false。
+ * 只做协议、轴、看门狗、参数和能力校验，并生成结构化 Job 或即时
+ * Completion。成功返回 HOST_PROTOCOL_OK；业务拒绝不会通过返回负值表达，
+ * 而是写入 completion->protocol_result。
+ */
+int host_dispatch_prepare(
+    struct host_dispatch *dispatch,
+    const struct host_protocol_frame *request,
+    uint32_t now_ms,
+    struct host_motor_job *job,
+    struct host_motor_completion *completion,
+    bool *needs_execution);
+
+/*
+ * 将已经完成的 Job/Completion 转换为协议响应。HEARTBEAT 等无响应操作会
+ * 将 has_response 置为 false。该函数不访问电机、看门狗或分发上下文。
+ */
+int host_dispatch_complete(
+    const struct host_motor_completion *completion,
+    struct host_protocol_frame *response,
+    bool *has_response);
+
+/*
+ * 兼容现有同步调用者：prepare -> host_motor_job_execute -> complete。
+ * 后续 MotorControlTask 接入后，worker 应直接调用 prepare/execute/complete，
+ * 不再使用此过渡接口。
  */
 int host_dispatch_handle(
     struct host_dispatch *dispatch,
