@@ -353,6 +353,38 @@ static int test_validation_and_buffer_errors(void)
     return 0;
 }
 
+static int test_unknown_request_and_response_contracts(void)
+{
+    struct host_protocol_frame frame;
+
+    /* 未知请求只要基础字段合法，就交给业务层返回 UNKNOWN_COMMAND。 */
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 200U,
+                             0x7EU, 0U);
+    frame.payload_length = 3U;
+    frame.payload[0] = 0x11U;
+    frame.payload[1] = 0x22U;
+    frame.payload[2] = 0x33U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    /* 未知命令响应只允许携带 result:u16。 */
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 200U,
+                             0x7EU, 0U);
+    frame.payload_length = 2U;
+    frame.payload[0] = 0x03U;
+    frame.payload[1] = 0x00U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    frame.payload_length = 3U;
+    CHECK(host_protocol_validate_frame(&frame) ==
+          HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    frame.type = HOST_PROTOCOL_TYPE_REQUEST;
+    frame.axis = 4U;
+    frame.payload_length = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_crc_and_encode_decode() == 0);
@@ -363,6 +395,7 @@ int main(void)
     CHECK(test_parser_discards_bad_length_and_noise() == 0);
     CHECK(test_status_and_response_contracts() == 0);
     CHECK(test_validation_and_buffer_errors() == 0);
+    CHECK(test_unknown_request_and_response_contracts() == 0);
     puts("host protocol tests passed");
     return 0;
 }

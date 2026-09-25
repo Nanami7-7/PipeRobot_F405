@@ -278,16 +278,37 @@ int host_protocol_validate_frame(const struct host_protocol_frame *frame)
     if (frame->payload_length > HOST_PROTOCOL_MAX_PAYLOAD) {
         return HOST_PROTOCOL_ERR_INVALID_LENGTH;
     }
-    if (!command_is_known(frame->command)) {
-        return HOST_PROTOCOL_ERR_INVALID_COMMAND;
-    }
 
     switch (frame->type) {
     case HOST_PROTOCOL_TYPE_REQUEST:
-        return validate_request_contract(frame);
+        /*
+         * 未知请求仍然是合法的协议帧：只要基础字段、长度和 CRC
+         * 正确，就交给业务分发层返回 UNKNOWN_COMMAND。这样上位机
+         * 可以用同一套解析路径发现固件尚未支持的命令，而不是把它
+         * 误判成损坏帧。未知命令不能套用已知命令的 payload 契约，
+         * 这里只检查通用轴号范围。
+         */
+        if (command_is_known(frame->command)) {
+            return validate_request_contract(frame);
+        }
+        return frame->axis <= 3U ? HOST_PROTOCOL_OK
+                                 : HOST_PROTOCOL_ERR_INVALID_AXIS;
     case HOST_PROTOCOL_TYPE_RESPONSE:
+        /* 未知命令响应只回显 result:u16。 */
+        if (!command_is_known(frame->command)) {
+            if (frame->axis > 3U) {
+                return HOST_PROTOCOL_ERR_INVALID_AXIS;
+            }
+            return frame->payload_length == 2U
+                       ? HOST_PROTOCOL_OK
+                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
         return validate_response_payload(frame);
     case HOST_PROTOCOL_TYPE_STATUS:
+        /* 状态帧必须使用已定义的 GET_STATUS 命令。 */
+        if (!command_is_known(frame->command)) {
+            return HOST_PROTOCOL_ERR_INVALID_COMMAND;
+        }
         return validate_status_frame(frame);
     default:
         return HOST_PROTOCOL_ERR_INVALID_TYPE;
