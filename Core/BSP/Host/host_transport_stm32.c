@@ -52,6 +52,41 @@ static void clear_uart_error_flags(UART_HandleTypeDef *uart)
     __HAL_UART_CLEAR_IDLEFLAG(uart);
 }
 
+/*
+ * UART 错误可能由 HAL 的中断回调报告。这里仅在任务上下文调用：
+ * 停止 DMA、清除错误标志并丢弃无法确认完整性的活动 TX 帧。
+ * 不能把这些操作放回 HAL_UART_ErrorCallback()，否则会在 ISR 中执行
+ * 较重的 HAL/DMA 操作，且可能与任务中的 pump_tx 竞争 UART 状态。
+ */
+static int prepare_uart_recovery(
+    struct host_transport_stm32 *adapter)
+{
+    HAL_StatusTypeDef status;
+
+    if (!adapter_is_ready(adapter)) {
+        return HOST_TRANSPORT_STM32_ERR_NOT_INITIALIZED;
+    }
+
+    /* 先消费当前恢复请求；恢复期间若再次报错，ISR 会重新置位它。 */
+    adapter->uart_recovery_pending = 0U;
+    status = HAL_UART_DMAStop(adapter->uart);
+    clear_uart_error_flags(adapter->uart);
+
+    /* 错误发生时无法确认帧边界，活动或待启动帧均不得重放。 */
+    if (adapter->tx_active != 0U || adapter->tx_pending != 0U) {
+        adapter->tx_active = 0U;
+        adapter->tx_pending = 0U;
+        adapter->tx_dma_length = 0U;
+        ++adapter->tx_aborted_count;
+    }
+
+    adapter->rx_restart_pending = 1U;
+    if (status != HAL_OK) {
+        return HOST_TRANSPORT_STM32_ERR_UART;
+    }
+    return HOST_TRANSPORT_STM32_OK;
+}
+
 int host_transport_stm32_init(struct host_transport_stm32 *adapter,
                               UART_HandleTypeDef *uart,
                               struct host_transport *transport)
@@ -101,6 +136,7 @@ int host_transport_stm32_deinit(struct host_transport_stm32 *adapter)
     adapter->tx_active = 0U;
     adapter->tx_pending = 0U;
     adapter->rx_restart_pending = 0U;
+    adapter->uart_recovery_pending = 0U;
     return HOST_TRANSPORT_STM32_OK;
 }
 
@@ -190,10 +226,20 @@ int host_transport_stm32_process_rx(struct host_transport_stm32 *adapter)
         return HOST_TRANSPORT_STM32_ERR_NOT_INITIALIZED;
     }
 
+    if (adapter->uart_recovery_pending != 0U) {
+        restart_result = prepare_uart_recovery(adapter);
+        adapter->last_rx_error = restart_result;
+        if (restart_result != HOST_TRANSPORT_STM32_OK &&
+            first_error == HOST_TRANSPORT_STM32_OK) {
+            first_error = restart_result;
+        }
+    }
+
     if (adapter->rx_restart_pending != 0U) {
         restart_result = host_transport_stm32_start_rx(adapter);
         adapter->last_rx_error = restart_result;
-        if (restart_result != HOST_TRANSPORT_STM32_OK) {
+        if (restart_result != HOST_TRANSPORT_STM32_OK &&
+            first_error == HOST_TRANSPORT_STM32_OK) {
             first_error = restart_result;
         }
     }
@@ -333,29 +379,18 @@ void host_transport_stm32_on_tx_complete(
 void host_transport_stm32_on_uart_error(
     struct host_transport_stm32 *adapter)
 {
-    int restart_result;
-
     if (!adapter_is_ready(adapter)) {
         return;
     }
 
     ++adapter->uart_error_count;
-    /* 错误时无法确认帧是否已经发出，丢弃活动帧，避免半帧后重复发送。 */
-    if (adapter->tx_active != 0U) {
-        adapter->tx_active = 0U;
-        adapter->tx_pending = 0U;
-        adapter->tx_dma_length = 0U;
-        ++adapter->tx_aborted_count;
-    }
-
-    /* HAL_UART_DMAStop 同时停止收发 DMA；接收重启失败由任务上下文重试。 */
-    (void)HAL_UART_DMAStop(adapter->uart);
-    clear_uart_error_flags(adapter->uart);
-    restart_result = host_transport_stm32_start_rx(adapter);
-    adapter->last_rx_error = restart_result;
-    if (restart_result != HOST_TRANSPORT_STM32_OK) {
-        adapter->rx_restart_pending = 1U;
-    }
+    /*
+     * HAL 错误回调可能运行在 ISR 中。这里只记录事件，不能停止 DMA、
+     * 清除 UART 标志、重启接收或操作发送队列；这些动作由
+     * host_transport_stm32_process_rx() 在任务上下文完成。
+     */
+    adapter->uart_recovery_pending = 1U;
+    adapter->rx_restart_pending = 1U;
 }
 
 /* HAL 弱回调的唯一工程实现；其他 UART 直接忽略。 */

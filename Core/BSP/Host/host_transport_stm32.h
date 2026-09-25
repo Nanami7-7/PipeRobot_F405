@@ -56,6 +56,8 @@ struct host_transport_stm32 {
     volatile uint32_t rx_dropped_chunks;
     volatile uint8_t rx_overflow_pending;
     volatile uint8_t rx_restart_pending;
+    /* UART 错误回调只置位；DMA 停止、清错和重启由任务上下文完成。 */
+    volatile uint8_t uart_recovery_pending;
     volatile uint32_t uart_error_count;
     volatile int last_rx_error;
 
