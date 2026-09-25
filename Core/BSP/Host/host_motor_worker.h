@@ -2,6 +2,11 @@
  * @file    host_motor_worker.h
  * @brief   上位机电机 Job 的固定容量 Worker 队列。
  *
+ * Worker 是 MotorControlTask 的单所有者执行核心：所有提交、执行、取消和
+ * Completion 消费 API 都必须在同一个所有者上下文中调用。它故意不包含
+ * FreeRTOS 同步原语，也不是线程安全队列；HostTask 与它之间应通过外部
+ * RTOS 队列或其他单生产者/单消费者适配层通信。
+ *
  * Worker 只拥有借用的 motor_base 句柄，不拥有电机对象生命周期。
  * 它提供安全队列优先、普通 Job 取消以及 Completion 发布边界，
  * 不依赖 FreeRTOS、UART、HAL 或设备专属协议。
@@ -11,12 +16,16 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "host_motor_job.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* 宿主对象必须以零初始化对象开始第一次 init。 */
+#define HOST_MOTOR_WORKER_INITIALIZER {0}
 
 /* 容量可在构建时覆盖；容量同时约束待处理 Job 和未消费 Completion。 */
 #ifndef HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY
@@ -37,6 +46,20 @@ enum host_motor_worker_result {
     HOST_MOTOR_WORKER_ERR_BUSY = -6,
     HOST_MOTOR_WORKER_ERR_INVALID_JOB = -7,
     HOST_MOTOR_WORKER_ERR_EXECUTION = -8
+};
+
+/*
+ * 普通队列待执行 Job 的取消过滤条件。
+ *
+ * match_axis=false 表示不按轴过滤；为 true 时 axis 必须是 1..3。
+ * motion_only=true 只匹配会直接改变运动的 MOVE_RELATIVE、MOVE_ABSOLUTE
+ * 和 SET_VELOCITY Job；false 则匹配过滤范围内的所有普通 Job。
+ * 过滤器只作用于尚未开始执行的普通 Job，不会触碰安全队列或在途 Job。
+ */
+struct host_motor_worker_cancel_filter {
+    bool match_axis;
+    uint8_t axis;
+    bool motion_only;
 };
 
 struct host_motor_worker {
@@ -69,6 +92,7 @@ struct host_motor_worker {
     size_t safety_completion_tail;
     size_t safety_completion_count;
 
+    /* 仅供单所有者调试；不能作为跨任务同步或生命周期判断依据。 */
     int last_error;
 };
 
@@ -77,7 +101,10 @@ int host_motor_worker_init(
     struct host_motor_worker *worker,
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT]);
 
-/* 只允许在没有任务、Completion 和在途执行时销毁。 */
+/*
+ * 只允许在没有任务、Completion 和在途执行时销毁。
+ * 成功后对象回到零初始化状态，可以再次 init。
+ */
 int host_motor_worker_deinit(struct host_motor_worker *worker);
 
 /* 普通 Job 不得包含安全操作；安全 Job 必须单独提交。 */
@@ -96,7 +123,23 @@ int host_motor_worker_submit_safety(
  */
 int host_motor_worker_process_one(struct host_motor_worker *worker);
 
-/* 安全操作调用此函数清空尚未开始执行的普通 Job。 */
+/*
+ * 按过滤条件清空尚未开始执行的普通 Job。
+ *
+ * 该函数在单所有者上下文中完成一次不可分割的筛选/取消操作；如果当前
+ * Completion 容量不足以承接全部匹配 Job，则不移除任何 Job 并返回
+ * HOST_MOTOR_WORKER_ERR_COMPLETION_FULL。
+ */
+int host_motor_worker_cancel_pending_filtered(
+    struct host_motor_worker *worker,
+    enum host_motor_job_cancel_reason reason,
+    const struct host_motor_worker_cancel_filter *filter,
+    size_t *cancelled_count);
+
+/*
+ * 兼容的全量取消接口：取消所有尚未开始执行的普通 Job。
+ * 安全队列、正在执行的 Job 和已发布 Completion 均不受影响。
+ */
 int host_motor_worker_cancel_pending(
     struct host_motor_worker *worker,
     enum host_motor_job_cancel_reason reason,
@@ -107,7 +150,12 @@ int host_motor_worker_pop_completion(
     struct host_motor_worker *worker,
     struct host_motor_completion *completion);
 
+/*
+ * 返回“完全空闲”：没有在途 Job、待执行 Job 或未消费 Completion。
+ * 未初始化或 NULL 对象返回 false。
+ */
 bool host_motor_worker_is_idle(const struct host_motor_worker *worker);
+
 size_t host_motor_worker_pending_normal(
     const struct host_motor_worker *worker);
 size_t host_motor_worker_pending_safety(

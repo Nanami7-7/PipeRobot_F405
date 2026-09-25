@@ -7,6 +7,14 @@ static bool worker_is_ready(const struct host_motor_worker *worker)
     return worker != NULL && worker->initialized;
 }
 
+static int worker_result(struct host_motor_worker *worker, int result)
+{
+    if (worker != NULL) {
+        worker->last_error = result;
+    }
+    return result;
+}
+
 static size_t next_index(size_t index, size_t capacity)
 {
     ++index;
@@ -132,16 +140,98 @@ static void begin_cancelled_completion(
     completion->axis = job->axis;
 }
 
+static bool cancel_reason_is_valid(enum host_motor_job_cancel_reason reason)
+{
+    switch (reason) {
+    case HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED:
+    case HOST_MOTOR_JOB_CANCEL_WATCHDOG:
+    case HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED:
+        return true;
+    case HOST_MOTOR_JOB_CANCEL_NONE:
+    default:
+        return false;
+    }
+}
+
+static bool job_is_motion(const struct host_motor_job *job)
+{
+    if (job == NULL) {
+        return false;
+    }
+
+    switch (job->operation) {
+    case HOST_MOTOR_JOB_MOVE_RELATIVE:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
+    case HOST_MOTOR_JOB_SET_VELOCITY:
+        return true;
+    case HOST_MOTOR_JOB_NONE:
+    case HOST_MOTOR_JOB_DEVICE_INFO:
+    case HOST_MOTOR_JOB_HEARTBEAT:
+    case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
+    case HOST_MOTOR_JOB_ENABLE:
+    case HOST_MOTOR_JOB_DISABLE:
+    case HOST_MOTOR_JOB_STOP:
+    case HOST_MOTOR_JOB_STOP_ALL:
+    case HOST_MOTOR_JOB_GET_STATUS:
+    case HOST_MOTOR_JOB_GET_MODE:
+    case HOST_MOTOR_JOB_SET_MODE:
+    default:
+        return false;
+    }
+}
+
+static bool cancel_filter_is_valid(
+    const struct host_motor_worker_cancel_filter *filter)
+{
+    return filter != NULL &&
+           (!filter->match_axis ||
+            (filter->axis >= 1U &&
+             filter->axis <= HOST_MOTOR_JOB_AXIS_COUNT));
+}
+
+static bool job_matches_cancel_filter(
+    const struct host_motor_job *job,
+    const struct host_motor_worker_cancel_filter *filter)
+{
+    if (job == NULL || filter == NULL) {
+        return false;
+    }
+    if (filter->match_axis && job->axis != filter->axis) {
+        return false;
+    }
+    if (filter->motion_only && !job_is_motion(job)) {
+        return false;
+    }
+    return true;
+}
+
+static size_t count_matching_normal_jobs(
+    const struct host_motor_worker *worker,
+    const struct host_motor_worker_cancel_filter *filter)
+{
+    size_t count = 0U;
+    size_t index = worker->normal_head;
+    size_t scanned;
+
+    for (scanned = 0U; scanned < worker->normal_count; ++scanned) {
+        if (job_matches_cancel_filter(&worker->normal_jobs[index], filter)) {
+            ++count;
+        }
+        index = next_index(index, HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY);
+    }
+    return count;
+}
+
 int host_motor_worker_init(
     struct host_motor_worker *worker,
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT])
 {
     if (worker == NULL || axes == NULL) {
-        return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
     }
     if (worker->initialized) {
         /* 不允许重复 init 覆盖活动队列、在途任务或未消费结果。 */
-        return HOST_MOTOR_WORKER_ERR_BUSY;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_BUSY);
     }
 
     memset(worker, 0, sizeof(*worker));
@@ -157,13 +247,13 @@ int host_motor_worker_deinit(struct host_motor_worker *worker)
         return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
     }
     if (!worker->initialized) {
-        return HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
     }
     if (worker->executing || worker->normal_count != 0U ||
         worker->safety_count != 0U ||
         worker->normal_completion_count != 0U ||
         worker->safety_completion_count != 0U) {
-        return HOST_MOTOR_WORKER_ERR_BUSY;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_BUSY);
     }
 
     memset(worker, 0, sizeof(*worker));
@@ -176,17 +266,23 @@ int host_motor_worker_submit(
 {
     int ret;
 
-    if (!worker_is_ready(worker) || job == NULL) {
+    if (worker == NULL) {
         return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+    }
+    if (!worker->initialized) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    }
+    if (job == NULL) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
     }
     if (!operation_is_queueable(job) ||
         host_motor_job_operation_is_safety(job->operation)) {
-        return HOST_MOTOR_WORKER_ERR_INVALID_JOB;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_JOB);
     }
     /* 为每个已入队 Job 预留一个普通 Completion 槽，确保后续取消可回报。 */
     if (worker->normal_count + worker->normal_completion_count >=
         HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY) {
-        return HOST_MOTOR_WORKER_ERR_QUEUE_FULL;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_QUEUE_FULL);
     }
 
     ret = submit_to_queue(worker->normal_jobs,
@@ -195,8 +291,7 @@ int host_motor_worker_submit(
                           &worker->normal_tail,
                           &worker->normal_count,
                           job);
-    worker->last_error = ret;
-    return ret;
+    return worker_result(worker, ret);
 }
 
 int host_motor_worker_submit_safety(
@@ -205,17 +300,23 @@ int host_motor_worker_submit_safety(
 {
     int ret;
 
-    if (!worker_is_ready(worker) || job == NULL) {
+    if (worker == NULL) {
         return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+    }
+    if (!worker->initialized) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    }
+    if (job == NULL) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
     }
     if (!operation_is_queueable(job) ||
         !host_motor_job_operation_is_safety(job->operation)) {
-        return HOST_MOTOR_WORKER_ERR_INVALID_JOB;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_JOB);
     }
     /* 安全 Completion 有独立容量，不会被普通响应占满。 */
     if (worker->safety_count + worker->safety_completion_count >=
         HOST_MOTOR_WORKER_SAFETY_QUEUE_CAPACITY) {
-        return HOST_MOTOR_WORKER_ERR_QUEUE_FULL;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_QUEUE_FULL);
     }
 
     ret = submit_to_queue(worker->safety_jobs,
@@ -224,8 +325,7 @@ int host_motor_worker_submit_safety(
                           &worker->safety_tail,
                           &worker->safety_count,
                           job);
-    worker->last_error = ret;
-    return ret;
+    return worker_result(worker, ret);
 }
 
 int host_motor_worker_process_one(struct host_motor_worker *worker)
@@ -236,20 +336,24 @@ int host_motor_worker_process_one(struct host_motor_worker *worker)
     int ret;
     int execute_result;
 
-    if (!worker_is_ready(worker)) {
-        return HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED;
+    if (worker == NULL) {
+        return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+    }
+    if (!worker->initialized) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
     }
     if (worker->executing) {
-        return HOST_MOTOR_WORKER_ERR_BUSY;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_BUSY);
     }
     if (worker->safety_count == 0U && worker->normal_count == 0U) {
-        return HOST_MOTOR_WORKER_ERR_EMPTY;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_EMPTY);
     }
 
     safety = worker->safety_count != 0U;
     if (safety) {
         if (!safety_completion_has_room(worker)) {
-            return HOST_MOTOR_WORKER_ERR_COMPLETION_FULL;
+            return worker_result(worker,
+                                 HOST_MOTOR_WORKER_ERR_COMPLETION_FULL);
         }
         ret = pop_from_queue(worker->safety_jobs,
                              HOST_MOTOR_WORKER_SAFETY_QUEUE_CAPACITY,
@@ -258,7 +362,8 @@ int host_motor_worker_process_one(struct host_motor_worker *worker)
                              &job);
     } else {
         if (!normal_completion_has_room(worker)) {
-            return HOST_MOTOR_WORKER_ERR_COMPLETION_FULL;
+            return worker_result(worker,
+                                 HOST_MOTOR_WORKER_ERR_COMPLETION_FULL);
         }
         ret = pop_from_queue(worker->normal_jobs,
                              HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY,
@@ -267,28 +372,108 @@ int host_motor_worker_process_one(struct host_motor_worker *worker)
                              &job);
     }
     if (ret != HOST_MOTOR_WORKER_OK) {
-        worker->last_error = ret;
-        return ret;
+        return worker_result(worker, ret);
     }
 
     worker->executing = true;
     execute_result = host_motor_job_execute(&job, worker->axes, &completion);
     worker->executing = false;
     if (!completion.valid) {
-        worker->last_error = HOST_MOTOR_WORKER_ERR_EXECUTION;
-        return HOST_MOTOR_WORKER_ERR_EXECUTION;
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_EXECUTION);
     }
 
     ret = push_completion(worker, &completion, safety);
     if (ret != HOST_MOTOR_WORKER_OK) {
-        worker->last_error = ret;
-        return ret;
+        return worker_result(worker, ret);
     }
 
     /* 电机错误属于 Completion 业务结果，不是 Worker 队列错误。 */
     (void)execute_result;
-    worker->last_error = HOST_MOTOR_WORKER_OK;
-    return HOST_MOTOR_WORKER_OK;
+    return worker_result(worker, HOST_MOTOR_WORKER_OK);
+}
+
+int host_motor_worker_cancel_pending_filtered(
+    struct host_motor_worker *worker,
+    enum host_motor_job_cancel_reason reason,
+    const struct host_motor_worker_cancel_filter *filter,
+    size_t *cancelled_count)
+{
+    size_t cancelled = 0U;
+    size_t matching_count;
+    size_t original_count;
+    size_t scanned;
+
+    if (cancelled_count != NULL) {
+        *cancelled_count = 0U;
+    }
+    if (worker == NULL || cancelled_count == NULL) {
+        return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+    }
+    if (!worker->initialized) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    }
+    if (!cancel_reason_is_valid(reason) ||
+        !cancel_filter_is_valid(filter)) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+    }
+
+    matching_count = count_matching_normal_jobs(worker, filter);
+    if (matching_count >
+        HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY -
+            worker->normal_completion_count) {
+        /* 预检失败时不修改队列，调用者可以稍后重试。 */
+        return worker_result(worker,
+                             HOST_MOTOR_WORKER_ERR_COMPLETION_FULL);
+    }
+
+    original_count = worker->normal_count;
+    for (scanned = 0U; scanned < original_count; ++scanned) {
+        struct host_motor_job job;
+        struct host_motor_completion completion;
+        int ret;
+
+        ret = pop_from_queue(worker->normal_jobs,
+                             HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY,
+                             &worker->normal_head,
+                             &worker->normal_count,
+                             &job);
+        if (ret != HOST_MOTOR_WORKER_OK) {
+            *cancelled_count = cancelled;
+            return worker_result(worker, ret);
+        }
+
+        if (!job_matches_cancel_filter(&job, filter)) {
+            ret = submit_to_queue(worker->normal_jobs,
+                                  HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY,
+                                  &worker->normal_head,
+                                  &worker->normal_tail,
+                                  &worker->normal_count,
+                                  &job);
+            if (ret != HOST_MOTOR_WORKER_OK) {
+                *cancelled_count = cancelled;
+                return worker_result(worker, ret);
+            }
+            continue;
+        }
+
+        begin_cancelled_completion(&completion, &job);
+        host_motor_completion_mark_cancelled(&completion, reason);
+        if (!completion.cancelled) {
+            *cancelled_count = cancelled;
+            return worker_result(worker,
+                                 HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+        }
+
+        ret = push_normal_completion(worker, &completion);
+        if (ret != HOST_MOTOR_WORKER_OK) {
+            *cancelled_count = cancelled;
+            return worker_result(worker, ret);
+        }
+        ++cancelled;
+    }
+
+    *cancelled_count = cancelled;
+    return worker_result(worker, HOST_MOTOR_WORKER_OK);
 }
 
 int host_motor_worker_cancel_pending(
@@ -296,68 +481,25 @@ int host_motor_worker_cancel_pending(
     enum host_motor_job_cancel_reason reason,
     size_t *cancelled_count)
 {
-    size_t cancelled = 0U;
+    const struct host_motor_worker_cancel_filter filter = {
+        .match_axis = false,
+        .axis = 0U,
+        .motion_only = false
+    };
 
-    if (cancelled_count != NULL) {
-        *cancelled_count = 0U;
-    }
-    if (!worker_is_ready(worker) || cancelled_count == NULL) {
-        return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
-    }
-    if (reason == HOST_MOTOR_JOB_CANCEL_NONE) {
-        return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
-    }
-
-    while (worker->normal_count != 0U) {
-        struct host_motor_job job;
-        struct host_motor_completion completion;
-        int ret;
-
-        if (!normal_completion_has_room(worker)) {
-            worker->last_error = HOST_MOTOR_WORKER_ERR_COMPLETION_FULL;
-            *cancelled_count = cancelled;
-            return HOST_MOTOR_WORKER_ERR_COMPLETION_FULL;
-        }
-
-        ret = pop_from_queue(worker->normal_jobs,
-                             HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY,
-                             &worker->normal_head,
-                             &worker->normal_count,
-                             &job);
-        if (ret != HOST_MOTOR_WORKER_OK) {
-            worker->last_error = ret;
-            *cancelled_count = cancelled;
-            return ret;
-        }
-
-        begin_cancelled_completion(&completion, &job);
-        host_motor_completion_mark_cancelled(&completion, reason);
-        if (!completion.cancelled) {
-            worker->last_error = HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
-            *cancelled_count = cancelled;
-            return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
-        }
-
-        ret = push_normal_completion(worker, &completion);
-        if (ret != HOST_MOTOR_WORKER_OK) {
-            worker->last_error = ret;
-            *cancelled_count = cancelled;
-            return ret;
-        }
-        ++cancelled;
-    }
-
-    *cancelled_count = cancelled;
-    worker->last_error = HOST_MOTOR_WORKER_OK;
-    return HOST_MOTOR_WORKER_OK;
+    return host_motor_worker_cancel_pending_filtered(
+        worker, reason, &filter, cancelled_count);
 }
 
 int host_motor_worker_pop_completion(
     struct host_motor_worker *worker,
     struct host_motor_completion *completion)
 {
-    if (!worker_is_ready(worker) || completion == NULL) {
+    if (worker == NULL || completion == NULL) {
         return HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT;
+    }
+    if (!worker->initialized) {
+        return worker_result(worker, HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
     }
     if (worker->safety_completion_count != 0U) {
         *completion = worker->safety_completions[
@@ -366,7 +508,7 @@ int host_motor_worker_pop_completion(
             worker->safety_completion_head,
             HOST_MOTOR_WORKER_SAFETY_QUEUE_CAPACITY);
         --worker->safety_completion_count;
-        return HOST_MOTOR_WORKER_OK;
+        return worker_result(worker, HOST_MOTOR_WORKER_OK);
     }
     if (worker->normal_completion_count != 0U) {
         *completion = worker->normal_completions[
@@ -375,15 +517,17 @@ int host_motor_worker_pop_completion(
             worker->normal_completion_head,
             HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY);
         --worker->normal_completion_count;
-        return HOST_MOTOR_WORKER_OK;
+        return worker_result(worker, HOST_MOTOR_WORKER_OK);
     }
-    return HOST_MOTOR_WORKER_ERR_EMPTY;
+    return worker_result(worker, HOST_MOTOR_WORKER_ERR_EMPTY);
 }
 
 bool host_motor_worker_is_idle(const struct host_motor_worker *worker)
 {
     return worker_is_ready(worker) && !worker->executing &&
-           worker->normal_count == 0U && worker->safety_count == 0U;
+           worker->normal_count == 0U && worker->safety_count == 0U &&
+           worker->normal_completion_count == 0U &&
+           worker->safety_completion_count == 0U;
 }
 
 size_t host_motor_worker_pending_normal(

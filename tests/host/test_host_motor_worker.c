@@ -128,7 +128,10 @@ static int fixture_deinit(struct worker_fixture *fixture)
     return 0;
 }
 
-static struct host_motor_job make_move_job(uint16_t sequence, int64_t position)
+static struct host_motor_job make_move_job_for_axis(
+    uint16_t sequence,
+    int64_t position,
+    uint8_t axis)
 {
     struct host_motor_job job;
 
@@ -137,9 +140,14 @@ static struct host_motor_job make_move_job(uint16_t sequence, int64_t position)
     job.operation = HOST_MOTOR_JOB_MOVE_RELATIVE;
     job.sequence = sequence;
     job.command = HOST_PROTOCOL_CMD_MOVE_RELATIVE;
-    job.axis = 1U;
+    job.axis = axis;
     job.argument.position = position;
     return job;
+}
+
+static struct host_motor_job make_move_job(uint16_t sequence, int64_t position)
+{
+    return make_move_job_for_axis(sequence, position, 1U);
 }
 
 static struct host_motor_job make_stop_job(uint16_t sequence)
@@ -153,6 +161,269 @@ static struct host_motor_job make_stop_job(uint16_t sequence)
     job.command = HOST_PROTOCOL_CMD_STOP;
     job.axis = 1U;
     return job;
+}
+
+static struct host_motor_job make_enable_job(uint16_t sequence, uint8_t axis)
+{
+    struct host_motor_job job;
+
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_ENABLE;
+    job.sequence = sequence;
+    job.command = HOST_PROTOCOL_CMD_ENABLE;
+    job.axis = axis;
+    return job;
+}
+
+static int test_uninitialized_api_results(void)
+{
+    struct host_motor_worker worker = {0};
+    struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT] = {0};
+    struct host_motor_job move_job = make_move_job(2U, 20);
+    struct host_motor_job stop_job = make_stop_job(3U);
+    struct host_motor_completion completion;
+    const struct host_motor_worker_cancel_filter filter = {
+        .match_axis = false,
+        .axis = 0U,
+        .motion_only = false
+    };
+    size_t cancelled_count = 99U;
+
+    CHECK(!host_motor_worker_is_idle(&worker));
+    CHECK(host_motor_worker_deinit(&worker) ==
+          HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(host_motor_worker_submit(&worker, &move_job) ==
+          HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(host_motor_worker_submit_safety(&worker, &stop_job) ==
+          HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(host_motor_worker_process_one(&worker) ==
+          HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(host_motor_worker_cancel_pending(
+              &worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(cancelled_count == 0U);
+
+    cancelled_count = 99U;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(cancelled_count == 0U);
+    CHECK(host_motor_worker_pop_completion(&worker, &completion) ==
+          HOST_MOTOR_WORKER_ERR_NOT_INITIALIZED);
+    CHECK(host_motor_worker_pending_normal(&worker) == 0U);
+    CHECK(host_motor_worker_pending_safety(&worker) == 0U);
+    CHECK(host_motor_worker_pending_completions(&worker) == 0U);
+
+    CHECK(host_motor_worker_init(&worker, axes) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_deinit(&worker) == HOST_MOTOR_WORKER_OK);
+    return 0;
+}
+
+static int test_idle_includes_unconsumed_completion(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job job = make_move_job(4U, 40);
+    struct host_motor_completion completion;
+
+    CHECK(fixture_init(&fixture) == 0);
+    CHECK(host_motor_worker_is_idle(&fixture.worker));
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 0U);
+    CHECK(host_motor_worker_pending_completions(&fixture.worker) == 1U);
+    CHECK(!host_motor_worker_is_idle(&fixture.worker));
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_is_idle(&fixture.worker));
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_cancel_by_axis_and_motion_only(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job axis_one_move =
+        make_move_job_for_axis(100U, 100, 1U);
+    struct host_motor_job axis_two_enable = make_enable_job(101U, 2U);
+    struct host_motor_job axis_two_move =
+        make_move_job_for_axis(102U, 102, 2U);
+    struct host_motor_job axis_three_move =
+        make_move_job_for_axis(103U, 103, 3U);
+    const struct host_motor_worker_cancel_filter filter = {
+        .match_axis = true,
+        .axis = 2U,
+        .motion_only = true
+    };
+    struct host_motor_completion completion;
+    size_t cancelled_count = 99U;
+
+    CHECK(fixture_init(&fixture) == 0);
+    CHECK(host_motor_worker_submit(&fixture.worker, &axis_one_move) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &axis_two_enable) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &axis_two_move) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &axis_three_move) ==
+          HOST_MOTOR_WORKER_OK);
+
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled_count == 1U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 3U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled);
+    CHECK(completion.sequence == 102U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_ERR_EMPTY);
+    CHECK(host_motor_worker_cancel_pending(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED,
+              &cancelled_count) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled_count == 3U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_invalid_cancel_filters(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job job = make_move_job(200U, 200);
+    struct host_motor_worker_cancel_filter filter;
+    struct host_motor_completion completion;
+    size_t cancelled_count = 99U;
+
+    CHECK(fixture_init(&fixture) == 0);
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+          HOST_MOTOR_WORKER_OK);
+
+    cancelled_count = 99U;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, NULL,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+    CHECK(cancelled_count == 0U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 1U);
+
+    filter.match_axis = true;
+    filter.axis = 0U;
+    filter.motion_only = false;
+    cancelled_count = 99U;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+    CHECK(cancelled_count == 0U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 1U);
+
+    filter.axis = (uint8_t)(HOST_MOTOR_JOB_AXIS_COUNT + 1U);
+    cancelled_count = 99U;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+    CHECK(cancelled_count == 0U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 1U);
+
+    filter.match_axis = false;
+    filter.axis = 0U;
+    filter.motion_only = true;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled_count == 1U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.sequence == 200U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_cancel_completion_capacity_precheck(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job job;
+    struct host_motor_worker_cancel_filter filter = {
+        .match_axis = false,
+        .axis = 0U,
+        .motion_only = false
+    };
+    size_t cancelled_count = 99U;
+    size_t index;
+
+    CHECK(fixture_init(&fixture) == 0);
+    for (index = 0U; index < HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY; ++index) {
+        job = make_move_job((uint16_t)(250U + index), (int64_t)index);
+        CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+              HOST_MOTOR_WORKER_OK);
+    }
+
+    /* Model a full Completion ring while pending Jobs are still present. */
+    fixture.worker.normal_completion_count =
+        HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY;
+    CHECK(host_motor_worker_cancel_pending_filtered(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
+              &cancelled_count) == HOST_MOTOR_WORKER_ERR_COMPLETION_FULL);
+    CHECK(cancelled_count == 0U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) ==
+          HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY);
+
+    fixture.worker.normal_completion_count = 0U;
+    CHECK(host_motor_worker_cancel_pending(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED,
+              &cancelled_count) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled_count == HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_queue_order_and_cancel_completion_order(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job job;
+    struct host_motor_completion completion;
+    size_t index;
+
+    CHECK(fixture_init(&fixture) == 0);
+    for (index = 0U; index < HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY; ++index) {
+        job = make_move_job((uint16_t)(300U + index), (int64_t)index);
+        CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+              HOST_MOTOR_WORKER_OK);
+    }
+    CHECK(host_motor_worker_process_one(&fixture.worker) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.sequence == 300U);
+    job = make_move_job(304U, 4);
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+          HOST_MOTOR_WORKER_OK);
+    for (index = 1U; index <= HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY; ++index) {
+        CHECK(host_motor_worker_process_one(&fixture.worker) ==
+              HOST_MOTOR_WORKER_OK);
+        CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+              HOST_MOTOR_WORKER_OK);
+        CHECK(completion.sequence == (uint16_t)(300U + index));
+    }
+
+    for (index = 0U; index < HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY; ++index) {
+        job = make_move_job((uint16_t)(400U + index), (int64_t)index);
+        CHECK(host_motor_worker_submit(&fixture.worker, &job) ==
+              HOST_MOTOR_WORKER_OK);
+    }
+    CHECK(host_motor_worker_cancel_pending(
+              &fixture.worker, HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED,
+              &index) == HOST_MOTOR_WORKER_OK);
+    CHECK(index == HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY);
+    for (index = 0U; index < HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY; ++index) {
+        CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+              HOST_MOTOR_WORKER_OK);
+        CHECK(completion.sequence == (uint16_t)(400U + index));
+        CHECK(completion.cancelled);
+    }
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
 }
 
 static int test_initialization_and_deinitialization(void)
@@ -348,11 +619,17 @@ static int test_cancel_pending_and_cancel_none(void)
 
 int main(void)
 {
+    CHECK(test_uninitialized_api_results() == 0);
     CHECK(test_initialization_and_deinitialization() == 0);
+    CHECK(test_idle_includes_unconsumed_completion() == 0);
     CHECK(test_normal_execution_and_completion() == 0);
     CHECK(test_safety_priority_and_completion_priority() == 0);
     CHECK(test_queue_full_for_normal_and_safety() == 0);
     CHECK(test_cancel_pending_and_cancel_none() == 0);
+    CHECK(test_cancel_by_axis_and_motion_only() == 0);
+    CHECK(test_invalid_cancel_filters() == 0);
+    CHECK(test_cancel_completion_capacity_precheck() == 0);
+    CHECK(test_queue_order_and_cancel_completion_order() == 0);
     puts("host motor worker tests passed");
     return 0;
 }
