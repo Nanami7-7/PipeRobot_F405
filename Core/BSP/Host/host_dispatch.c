@@ -91,6 +91,46 @@ static bool command_requires_heartbeat(uint8_t command)
     }
 }
 
+static motor_capability_mask_t control_capability_for_command(uint8_t command)
+{
+    switch (command) {
+    case HOST_PROTOCOL_CMD_ENABLE:
+        return MOTOR_CAP_ENABLE;
+    case HOST_PROTOCOL_CMD_DISABLE:
+        return MOTOR_CAP_DISABLE;
+    case HOST_PROTOCOL_CMD_STOP:
+        return MOTOR_CAP_STOP;
+    default:
+        return 0U;
+    }
+}
+
+static motor_capability_mask_t motion_capability_for_command(uint8_t command)
+{
+    switch (command) {
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE:
+        return MOTOR_CAP_MOVE_RELATIVE;
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE:
+        return MOTOR_CAP_MOVE_ABSOLUTE;
+    case HOST_PROTOCOL_CMD_SET_VELOCITY:
+        return MOTOR_CAP_SET_VELOCITY;
+    default:
+        return 0U;
+    }
+}
+
+static uint16_t capability_result(const struct motor_base *motor,
+                                  motor_capability_mask_t capability)
+{
+    if (motor == NULL) {
+        return HOST_PROTOCOL_RESULT_NOT_INITIALIZED;
+    }
+    if (capability == 0U || !motor_has_capability(motor, capability)) {
+        return HOST_PROTOCOL_RESULT_NOT_SUPPORTED;
+    }
+    return HOST_PROTOCOL_RESULT_OK;
+}
+
 static uint16_t watchdog_gate(const struct host_dispatch *dispatch,
                               uint8_t command)
 {
@@ -333,6 +373,8 @@ static int build_status_response(const struct host_dispatch *dispatch,
     motor = dispatch_axis(dispatch, axis);
     if (motor == NULL) {
         result = MOTOR_ERR_NOT_INITIALIZED;
+    } else if (!motor_has_capability(motor, MOTOR_CAP_GET_STATUS)) {
+        result = MOTOR_ERR_NOT_IMPLEMENTED;
     } else {
         result = motor_get_status(motor, &status);
     }
@@ -383,6 +425,7 @@ static int handle_control_command(struct host_dispatch *dispatch,
                                   struct host_protocol_frame *response)
 {
     struct motor_base *motor;
+    motor_capability_mask_t capability;
     uint16_t gate_result;
     int result;
 
@@ -390,6 +433,12 @@ static int handle_control_command(struct host_dispatch *dispatch,
     if (motor == NULL) {
         return response_set_result(response,
                                    HOST_PROTOCOL_RESULT_NOT_INITIALIZED);
+    }
+
+    capability = control_capability_for_command(request->command);
+    if (capability_result(motor, capability) != HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response,
+                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
     }
 
     gate_result = watchdog_gate(dispatch, request->command);
@@ -419,6 +468,7 @@ static int handle_motion_command(struct host_dispatch *dispatch,
                                  struct host_protocol_frame *response)
 {
     struct motor_base *motor;
+    motor_capability_mask_t capability;
     uint16_t gate_result;
     int result;
 
@@ -426,6 +476,12 @@ static int handle_motion_command(struct host_dispatch *dispatch,
     if (motor == NULL) {
         return response_set_result(response,
                                    HOST_PROTOCOL_RESULT_NOT_INITIALIZED);
+    }
+
+    capability = motion_capability_for_command(request->command);
+    if (capability_result(motor, capability) != HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response,
+                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
     }
 
     gate_result = watchdog_gate(dispatch, request->command);
@@ -487,9 +543,16 @@ static int handle_stop_all(const struct host_dispatch *dispatch,
 
     for (axis = 1U; axis <= HOST_DISPATCH_AXIS_COUNT; ++axis) {
         struct motor_base *motor = dispatch_axis(dispatch, axis);
-        int motor_result = motor == NULL
-                               ? MOTOR_ERR_NOT_INITIALIZED
-                               : motor_stop(motor);
+        int motor_result;
+
+        if (motor == NULL) {
+            motor_result = MOTOR_ERR_NOT_INITIALIZED;
+        } else if (!motor_has_capability(motor, MOTOR_CAP_STOP)) {
+            /* STOP_ALL 仍逐轴尝试；单轴不支持不能阻断其他轴。 */
+            motor_result = MOTOR_ERR_NOT_IMPLEMENTED;
+        } else {
+            motor_result = motor_stop(motor);
+        }
         axis_results[axis - 1U] = map_motor_result(motor_result);
         if (axis_results[axis - 1U] != HOST_PROTOCOL_RESULT_OK) {
             overall = HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK;
@@ -527,9 +590,17 @@ static int handle_get_mode(const struct host_dispatch *dispatch,
         return response_set_result(response,
                                    HOST_PROTOCOL_RESULT_NOT_INITIALIZED);
     }
+    if (capability_result(motor, MOTOR_CAP_GET_MODE) !=
+        HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response,
+                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
+    }
     result = motor_get_mode(motor, &mode);
     if (result != MOTOR_OK) {
         return response_set_result(response, map_motor_result(result));
+    }
+    if (mode > UINT8_MAX || !mode_is_valid((uint8_t)mode)) {
+        return response_set_result(response, HOST_PROTOCOL_RESULT_PROTOCOL);
     }
     return response_set_result_u8(response, HOST_PROTOCOL_RESULT_OK,
                                   (uint8_t)mode);
@@ -545,6 +616,11 @@ static int handle_set_mode(struct host_dispatch *dispatch,
     uint16_t gate_result;
     int result;
 
+    /* 轴 3 的 ERA special-function 不冒充 PMC006B6 工作模式。 */
+    if (request->axis == 3U) {
+        return response_set_result(response,
+                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
+    }
     if (host_protocol_payload_read_u8(request->payload,
                                       request->payload_length,
                                       0U, &mode) != HOST_PROTOCOL_OK) {
@@ -554,15 +630,18 @@ static int handle_set_mode(struct host_dispatch *dispatch,
     if (!mode_is_valid(mode)) {
         return response_set_result(response, HOST_PROTOCOL_RESULT_RANGE);
     }
-    /* 轴 3 的 ERA special-function 不冒充 PMC006B6 工作模式。 */
-    if (request->axis == 3U) {
-        return response_set_result(response,
-                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
-    }
     motor = dispatch_axis(dispatch, request->axis);
     if (motor == NULL) {
         return response_set_result(response,
                                    HOST_PROTOCOL_RESULT_NOT_INITIALIZED);
+    }
+    /* SET_MODE 的契约包含写入后读回；缺少任一能力时不得先写设备。 */
+    if (capability_result(motor, MOTOR_CAP_SET_MODE) !=
+            HOST_PROTOCOL_RESULT_OK ||
+        capability_result(motor, MOTOR_CAP_GET_MODE) !=
+            HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response,
+                                   HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
     }
     gate_result = watchdog_gate(dispatch, request->command);
     if (gate_result != HOST_PROTOCOL_RESULT_OK) {
@@ -577,6 +656,10 @@ static int handle_set_mode(struct host_dispatch *dispatch,
     result = motor_get_mode(motor, &effective_mode);
     if (result != MOTOR_OK) {
         return response_set_result(response, map_motor_result(result));
+    }
+    if (effective_mode > UINT8_MAX ||
+        !mode_is_valid((uint8_t)effective_mode)) {
+        return response_set_result(response, HOST_PROTOCOL_RESULT_PROTOCOL);
     }
     return response_set_result_u8(response, HOST_PROTOCOL_RESULT_OK,
                                   (uint8_t)effective_mode);

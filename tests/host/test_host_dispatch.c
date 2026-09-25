@@ -29,6 +29,8 @@ struct fake_motor {
     unsigned velocity_calls;
     unsigned mode_get_calls;
     unsigned mode_set_calls;
+    unsigned status_get_calls;
+    bool invalid_mode_readback;
     int64_t last_position;
     int32_t last_velocity;
 };
@@ -126,6 +128,7 @@ static int fake_get_status(struct motor_base *base, struct motor_status *status)
     if (motor == NULL || status == NULL) {
         return MOTOR_ERR_INVALID;
     }
+    ++motor->status_get_calls;
     memset(status, 0, sizeof(*status));
     status->valid_fields = MOTOR_STATUS_VALID_POSITION |
                            MOTOR_STATUS_VALID_VELOCITY |
@@ -158,7 +161,7 @@ static int fake_get_mode(struct motor_base *base, uint32_t *mode)
         return MOTOR_ERR_INVALID;
     }
     ++motor->mode_get_calls;
-    *mode = motor->mode;
+    *mode = motor->invalid_mode_readback ? UINT32_C(0x7F) : motor->mode;
     return MOTOR_OK;
 }
 
@@ -355,6 +358,186 @@ static int test_dispatch_commands_and_mode(void)
     return 0;
 }
 
+
+static int test_capability_contracts(void)
+{
+    struct fake_motor motors[3];
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    motor_capability_mask_t original_caps[HOST_DISPATCH_AXIS_COUNT];
+    struct host_dispatch dispatch;
+    struct host_watchdog watchdog;
+    struct host_protocol_frame request;
+    struct host_protocol_frame response;
+    bool has_response;
+    uint16_t result;
+    unsigned before;
+    int ret;
+    unsigned i;
+
+    fake_freertos_reset();
+    fake_motor_reset_all();
+    for (i = 0U; i < HOST_DISPATCH_AXIS_COUNT; ++i) {
+        CHECK(fake_motor_start(&motors[i], i) == MOTOR_OK);
+        axes[i] = &motors[i].base;
+        original_caps[i] = motors[i].base.capabilities;
+    }
+    CHECK(host_watchdog_init(&watchdog, 0U, 500U) == HOST_WATCHDOG_OK);
+    host_dispatch_init(&dispatch, axes, &watchdog);
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 1U,
+                           1U, &response, &has_response) == HOST_PROTOCOL_OK);
+    CHECK(!has_response);
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_ENABLE;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_ENABLE, 1U, 2U,
+                           10U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].enable_calls == 0U);
+    motors[0].base.capabilities |= MOTOR_CAP_ENABLE;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_DISABLE;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_DISABLE, 1U, 3U,
+                           20U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].disable_calls == 0U);
+    motors[0].base.capabilities |= MOTOR_CAP_DISABLE;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_STOP;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_STOP, 1U, 4U,
+                           30U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].stop_calls == 0U);
+    motors[0].base.capabilities |= MOTOR_CAP_STOP;
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 5U,
+                             HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U);
+    request.payload_length = 8U;
+    CHECK(host_protocol_payload_write_i64(request.payload,
+                                          request.payload_length, 0U,
+                                          10) == HOST_PROTOCOL_OK);
+    motors[0].base.capabilities &= ~MOTOR_CAP_MOVE_RELATIVE;
+    before = motors[0].relative_calls;
+    ret = host_dispatch_handle(&dispatch, &request, 40U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].relative_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_MOVE_RELATIVE;
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 6U,
+                             HOST_PROTOCOL_CMD_MOVE_ABSOLUTE, 1U);
+    request.payload_length = 8U;
+    CHECK(host_protocol_payload_write_i64(request.payload,
+                                          request.payload_length, 0U,
+                                          10) == HOST_PROTOCOL_OK);
+    motors[0].base.capabilities &= ~MOTOR_CAP_MOVE_ABSOLUTE;
+    before = motors[0].absolute_calls;
+    ret = host_dispatch_handle(&dispatch, &request, 50U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].absolute_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_MOVE_ABSOLUTE;
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 7U,
+                             HOST_PROTOCOL_CMD_SET_VELOCITY, 1U);
+    request.payload_length = 4U;
+    CHECK(host_protocol_payload_write_i32(request.payload,
+                                          request.payload_length, 0U,
+                                          123) == HOST_PROTOCOL_OK);
+    motors[0].base.capabilities &= ~MOTOR_CAP_SET_VELOCITY;
+    before = motors[0].velocity_calls;
+    ret = host_dispatch_handle(&dispatch, &request, 60U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].velocity_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_SET_VELOCITY;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_GET_STATUS;
+    before = motors[0].status_get_calls;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_GET_STATUS, 1U, 8U,
+                           70U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].status_get_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_GET_STATUS;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_GET_MODE;
+    before = motors[0].mode_get_calls;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_GET_MODE, 1U, 9U,
+                           80U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].mode_get_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_GET_MODE;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_SET_MODE;
+    before = motors[0].mode_set_calls;
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 10U,
+                             HOST_PROTOCOL_CMD_SET_MODE, 1U);
+    request.payload_length = 1U;
+    request.payload[0] = HOST_PROTOCOL_MODE_PV;
+    ret = host_dispatch_handle(&dispatch, &request, 90U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].mode_set_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_SET_MODE;
+
+    motors[0].base.capabilities &= ~MOTOR_CAP_GET_MODE;
+    before = motors[0].mode_set_calls;
+    ret = host_dispatch_handle(&dispatch, &request, 100U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[0].mode_set_calls == before);
+    motors[0].base.capabilities |= MOTOR_CAP_GET_MODE;
+
+    motors[0].invalid_mode_readback = true;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_GET_MODE, 1U, 11U,
+                           110U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_PROTOCOL));
+    before = motors[0].mode_set_calls;
+    ret = host_dispatch_handle(&dispatch, &request, 120U, &response,
+                               &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && response_result(
+              &response, HOST_PROTOCOL_RESULT_PROTOCOL));
+    CHECK(motors[0].mode_set_calls == before + 1U);
+    motors[0].invalid_mode_readback = false;
+
+    for (i = 0U; i < HOST_DISPATCH_AXIS_COUNT; ++i) {
+        motors[i].base.capabilities = original_caps[i];
+    }
+    before = motors[0].stop_calls;
+    motors[1].base.capabilities &= ~MOTOR_CAP_STOP;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_STOP_ALL, 0U, 13U,
+                           130U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(host_protocol_payload_read_u16(response.payload,
+                                         response.payload_length, 0U,
+                                         &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK);
+    CHECK(host_protocol_payload_read_u16(response.payload,
+                                         response.payload_length, 2U,
+                                         &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_OK);
+    CHECK(host_protocol_payload_read_u16(response.payload,
+                                         response.payload_length, 4U,
+                                         &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
+    CHECK(host_protocol_payload_read_u16(response.payload,
+                                         response.payload_length, 6U,
+                                         &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_OK);
+    CHECK(motors[0].stop_calls == before + 1U);
+    CHECK(motors[1].stop_calls == 0U && motors[2].stop_calls == 1U);
+    return 0;
+}
+
 static int test_watchdog_latch_stop_all_and_unknown(void)
 {
     struct fake_motor motors[3];
@@ -431,6 +614,7 @@ static int test_watchdog_latch_stop_all_and_unknown(void)
 int main(void)
 {
     CHECK(test_dispatch_commands_and_mode() == 0);
+    CHECK(test_capability_contracts() == 0);
     CHECK(test_watchdog_latch_stop_all_and_unknown() == 0);
     puts("host dispatch tests passed");
     return 0;
