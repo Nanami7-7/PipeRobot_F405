@@ -84,6 +84,11 @@ struct host_status_reporter_snapshot {
 };
 
 /* host_status_reporter_* 返回 host_protocol 的错误码。 */
+int host_status_reporter_build_payload(
+    const struct host_status_reporter_snapshot *snapshot,
+    uint8_t *payload,
+    size_t capacity);
+
 int host_status_reporter_build_frame(
     uint16_t sequence,
     uint8_t axis,

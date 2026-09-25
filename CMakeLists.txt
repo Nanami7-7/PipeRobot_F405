@@ -54,6 +54,11 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_stepper.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_era.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor/motor_era_protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_protocol.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_transport.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_watchdog.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_status_reporter.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_dispatch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board/motors.c
 )
 
@@ -62,6 +67,7 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Motor
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Common
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board
 )

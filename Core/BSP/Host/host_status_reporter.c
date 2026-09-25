@@ -108,12 +108,30 @@ static void write_status_payload(
     }
 }
 
+int host_status_reporter_build_payload(
+    const struct host_status_reporter_snapshot *snapshot,
+    uint8_t *payload,
+    size_t capacity)
+{
+    if (snapshot == NULL || payload == NULL) {
+        return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
+    }
+    if (capacity < HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE) {
+        return HOST_PROTOCOL_ERR_BUFFER_TOO_SMALL;
+    }
+
+    write_status_payload(payload, snapshot);
+    return HOST_PROTOCOL_OK;
+}
+
 int host_status_reporter_build_frame(
     uint16_t sequence,
     uint8_t axis,
     const struct host_status_reporter_snapshot *snapshot,
     struct host_protocol_frame *frame)
 {
+    int ret;
+
     if (snapshot == NULL || frame == NULL) {
         return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
     }
@@ -124,7 +142,11 @@ int host_status_reporter_build_frame(
     host_protocol_frame_init(frame, HOST_PROTOCOL_TYPE_STATUS, sequence,
                              HOST_PROTOCOL_CMD_GET_STATUS, axis);
     frame->payload_length = HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE;
-    write_status_payload(frame->payload, snapshot);
+    ret = host_status_reporter_build_payload(snapshot, frame->payload,
+                                             sizeof(frame->payload));
+    if (ret != HOST_PROTOCOL_OK) {
+        return ret;
+    }
     return host_protocol_validate_frame(frame);
 }
 

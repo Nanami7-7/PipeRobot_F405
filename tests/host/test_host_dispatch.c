@@ -1,0 +1,437 @@
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "host_dispatch.h"
+#include "host_protocol.h"
+#include "host_watchdog.h"
+#include "motor_base.h"
+#include "test_support.h"
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+        return 1; \
+    } \
+} while (0)
+
+struct fake_motor {
+    struct motor_base base;
+    uint32_t mode;
+    bool busy;
+    unsigned init_calls;
+    unsigned enable_calls;
+    unsigned disable_calls;
+    unsigned stop_calls;
+    unsigned relative_calls;
+    unsigned absolute_calls;
+    unsigned velocity_calls;
+    unsigned mode_get_calls;
+    unsigned mode_set_calls;
+    int64_t last_position;
+    int32_t last_velocity;
+};
+
+static struct fake_motor *s_fake_motors[3];
+
+static struct fake_motor *fake_lookup(struct motor_base *base)
+{
+    unsigned i;
+
+    for (i = 0U; i < sizeof(s_fake_motors) / sizeof(s_fake_motors[0]); ++i) {
+        if (s_fake_motors[i] != NULL && &s_fake_motors[i]->base == base) {
+            return s_fake_motors[i];
+        }
+    }
+    return NULL;
+}
+
+static int fake_init(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->init_calls;
+    return MOTOR_OK;
+}
+
+static int fake_enable(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->enable_calls;
+    return MOTOR_OK;
+}
+
+static int fake_disable(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->disable_calls;
+    return MOTOR_OK;
+}
+
+static int fake_stop(struct motor_base *base)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->stop_calls;
+    return MOTOR_OK;
+}
+
+static int fake_move_relative(struct motor_base *base, int64_t position)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->relative_calls;
+    motor->last_position = position;
+    return MOTOR_OK;
+}
+
+static int fake_move_absolute(struct motor_base *base, int64_t position)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->absolute_calls;
+    motor->last_position = position;
+    return MOTOR_OK;
+}
+
+static int fake_set_velocity(struct motor_base *base, int32_t velocity)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->velocity_calls;
+    motor->last_velocity = velocity;
+    return MOTOR_OK;
+}
+
+static int fake_get_status(struct motor_base *base, struct motor_status *status)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL || status == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    memset(status, 0, sizeof(*status));
+    status->valid_fields = MOTOR_STATUS_VALID_POSITION |
+                           MOTOR_STATUS_VALID_VELOCITY |
+                           MOTOR_STATUS_VALID_ALARM;
+    status->state_flags = MOTOR_STATE_ENABLED;
+    status->position = motor->last_position;
+    status->velocity = motor->last_velocity;
+    status->alarm_code = 0U;
+    return MOTOR_OK;
+}
+
+static int fake_set_mode(struct motor_base *base, uint32_t mode)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    if (motor->busy) {
+        return MOTOR_ERR_BUSY;
+    }
+    ++motor->mode_set_calls;
+    motor->mode = mode;
+    return MOTOR_OK;
+}
+
+static int fake_get_mode(struct motor_base *base, uint32_t *mode)
+{
+    struct fake_motor *motor = fake_lookup(base);
+    if (motor == NULL || mode == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    ++motor->mode_get_calls;
+    *mode = motor->mode;
+    return MOTOR_OK;
+}
+
+static const struct motor_ops s_motor_ops = {
+    .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP,
+    .init = fake_init,
+    .deinit = NULL,
+    .enable = fake_enable,
+    .disable = fake_disable,
+    .stop = fake_stop,
+    .quick_stop = NULL,
+    .reset = NULL,
+    .clear_fault = NULL,
+};
+
+static const struct motor_motion_ops s_motion_ops = {
+    .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_SET_VELOCITY,
+    .move_relative = fake_move_relative,
+    .move_absolute = fake_move_absolute,
+    .set_velocity = fake_set_velocity,
+    .set_acceleration = NULL,
+    .set_deceleration = NULL,
+    .home = NULL,
+};
+
+static const struct motor_feedback_ops s_feedback_ops = {
+    .capability_mask = MOTOR_CAP_GET_STATUS,
+    .get_position = NULL,
+    .get_encoder_position = NULL,
+    .get_velocity = NULL,
+    .get_current = NULL,
+    .get_temperature = NULL,
+    .get_alarm = NULL,
+    .get_status = fake_get_status,
+};
+
+static const struct motor_config_ops s_config_ops = {
+    .capability_mask = MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE,
+    .set_mode = fake_set_mode,
+    .get_mode = fake_get_mode,
+    .save_parameters = NULL,
+    .read_parameter = NULL,
+    .write_parameter = NULL,
+};
+
+static int fake_motor_start(struct fake_motor *motor, unsigned index)
+{
+    char name[16];
+    int ret;
+
+    memset(motor, 0, sizeof(*motor));
+    motor->mode = HOST_PROTOCOL_MODE_POSITION;
+    (void)snprintf(name, sizeof(name), "fake-%u", index + 1U);
+    s_fake_motors[index] = motor;
+    ret = motor_base_init(&motor->base, name, &s_motor_ops, &s_motion_ops,
+                          &s_feedback_ops, &s_config_ops);
+    if (ret != MOTOR_OK) {
+        s_fake_motors[index] = NULL;
+        return ret;
+    }
+    ret = motor_init(&motor->base);
+    if (ret != MOTOR_OK) {
+        (void)motor_deinit(&motor->base);
+    }
+    return ret;
+}
+
+static void fake_motor_reset_all(void)
+{
+    unsigned i;
+    for (i = 0U; i < sizeof(s_fake_motors) / sizeof(s_fake_motors[0]); ++i) {
+        s_fake_motors[i] = NULL;
+    }
+}
+
+static int dispatch_request(struct host_dispatch *dispatch,
+                            uint8_t command,
+                            uint8_t axis,
+                            uint16_t sequence,
+                            uint32_t now_ms,
+                            struct host_protocol_frame *response,
+                            bool *has_response)
+{
+    struct host_protocol_frame request;
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST,
+                             sequence, command, axis);
+    return host_dispatch_handle(dispatch, &request, now_ms, response,
+                                has_response);
+}
+
+static int response_result(const struct host_protocol_frame *response,
+                           uint16_t expected)
+{
+    uint16_t result = UINT16_C(0xFFFF);
+    if (response == NULL || response->payload_length < 2U) {
+        return 0;
+    }
+    if (host_protocol_payload_read_u16(response->payload,
+                                       response->payload_length, 0U,
+                                       &result) != HOST_PROTOCOL_OK) {
+        return 0;
+    }
+    return result == expected;
+}
+
+static int test_dispatch_commands_and_mode(void)
+{
+    struct fake_motor motors[3];
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    struct host_dispatch dispatch;
+    struct host_watchdog watchdog;
+    struct host_protocol_frame response;
+    bool has_response;
+    unsigned before;
+    int ret;
+
+    fake_freertos_reset();
+    fake_motor_reset_all();
+    CHECK(fake_motor_start(&motors[0], 0U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[1], 1U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[2], 2U) == MOTOR_OK);
+    axes[0] = &motors[0].base;
+    axes[1] = &motors[1].base;
+    axes[2] = &motors[2].base;
+    CHECK(host_watchdog_init(&watchdog, 0U, 500U) == HOST_WATCHDOG_OK);
+    host_dispatch_init(&dispatch, axes, &watchdog);
+
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_ENABLE, 1U, 1U,
+                           1U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response_result(&response,
+                          HOST_PROTOCOL_RESULT_WATCHDOG_NOT_READY));
+    CHECK(motors[0].enable_calls == 0U);
+
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 2U,
+                           10U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && !has_response);
+
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_ENABLE, 1U, 3U,
+                           20U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+    CHECK(motors[0].enable_calls == 1U);
+
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_GET_MODE, 1U, 4U,
+                           30U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response.payload_length == 3U);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+    CHECK(response.payload[2] == HOST_PROTOCOL_MODE_POSITION);
+
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_SET_MODE, 1U, 5U,
+                           40U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    {
+        struct host_protocol_frame request;
+        host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 5U,
+                                 HOST_PROTOCOL_CMD_SET_MODE, 1U);
+        request.payload_length = 1U;
+        request.payload[0] = HOST_PROTOCOL_MODE_PV;
+        ret = host_dispatch_handle(&dispatch, &request, 50U, &response,
+                                   &has_response);
+    }
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+    CHECK(response.payload_length == 3U);
+    CHECK(response.payload[2] == HOST_PROTOCOL_MODE_PV);
+    CHECK(motors[0].mode_set_calls == 1U && motors[0].mode_get_calls == 2U);
+
+    before = motors[2].mode_get_calls;
+    ret = dispatch_request(&dispatch, HOST_PROTOCOL_CMD_GET_MODE, 3U, 6U,
+                           60U, &response, &has_response);
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_NOT_SUPPORTED));
+    CHECK(motors[2].mode_get_calls == before);
+
+    {
+        struct host_protocol_frame request;
+        host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 7U,
+                                 HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U);
+        request.payload_length = 8U;
+        CHECK(host_protocol_payload_write_i64(request.payload,
+                                               request.payload_length, 0U,
+                                               1234) == HOST_PROTOCOL_OK);
+        ret = host_dispatch_handle(&dispatch, &request, 70U, &response,
+                                   &has_response);
+    }
+    CHECK(ret == HOST_PROTOCOL_OK && has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+    CHECK(motors[0].relative_calls == 1U && motors[0].last_position == 1234);
+
+    return 0;
+}
+
+static int test_watchdog_latch_stop_all_and_unknown(void)
+{
+    struct fake_motor motors[3];
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    struct host_dispatch dispatch;
+    struct host_watchdog watchdog;
+    struct host_protocol_frame response;
+    struct host_protocol_frame request;
+    bool has_response;
+    uint16_t result;
+    int ret;
+
+    fake_freertos_reset();
+    fake_motor_reset_all();
+    CHECK(fake_motor_start(&motors[0], 0U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[1], 1U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[2], 2U) == MOTOR_OK);
+    axes[0] = &motors[0].base;
+    axes[1] = &motors[1].base;
+    axes[2] = &motors[2].base;
+    CHECK(host_watchdog_init(&watchdog, 0U, 500U) == HOST_WATCHDOG_OK);
+    host_dispatch_init(&dispatch, axes, &watchdog);
+
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 1U,
+                           1U, &response, &has_response) == HOST_PROTOCOL_OK);
+    CHECK(!has_response);
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                           2U, 100U, &response, &has_response) ==
+          HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 2U,
+                             HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U);
+    request.payload_length = 8U;
+    CHECK(host_protocol_payload_write_i64(request.payload,
+                                          request.payload_length, 0U,
+                                          88) == HOST_PROTOCOL_OK);
+    CHECK(host_dispatch_handle(&dispatch, &request, 100U, &response,
+                               &has_response) == HOST_PROTOCOL_OK);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+
+    /* 超时锁存后，运动被拒绝，而 STOP_ALL 仍逐轴尝试。 */
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_ENABLE, 1U, 3U,
+                           601U, &response, &has_response) == HOST_PROTOCOL_OK);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_WATCHDOG_LATCHED));
+    CHECK(motors[0].stop_calls == 0U);
+
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_STOP_ALL, 0U, 4U,
+                           602U, &response, &has_response) == HOST_PROTOCOL_OK);
+    CHECK(has_response && response.payload_length == 8U);
+    CHECK(host_protocol_payload_read_u16(response.payload,
+                                         response.payload_length, 0U,
+                                         &result) == HOST_PROTOCOL_OK);
+    CHECK(result == HOST_PROTOCOL_RESULT_OK);
+    CHECK(motors[0].stop_calls == 1U && motors[1].stop_calls == 1U &&
+          motors[2].stop_calls == 1U);
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, 5U,
+                             0x99U, 0U);
+    CHECK(host_dispatch_handle(&dispatch, &request, 603U, &response,
+                               &has_response) == HOST_PROTOCOL_OK);
+    CHECK(has_response);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_UNKNOWN_COMMAND));
+
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 6U,
+                           610U, &response, &has_response) == HOST_PROTOCOL_OK);
+    CHECK(!has_response);
+    CHECK(dispatch_request(&dispatch, HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
+                           7U, 620U, &response, &has_response) ==
+          HOST_PROTOCOL_OK);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
+    return 0;
+}
+
+int main(void)
+{
+    CHECK(test_dispatch_commands_and_mode() == 0);
+    CHECK(test_watchdog_latch_stop_all_and_unknown() == 0);
+    puts("host dispatch tests passed");
+    return 0;
+}

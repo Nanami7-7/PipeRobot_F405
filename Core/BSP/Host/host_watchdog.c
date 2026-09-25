@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include "host_watchdog.h"
 
 static bool heartbeat_is_recent(const struct host_watchdog *watchdog,

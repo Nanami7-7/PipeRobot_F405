@@ -99,3 +99,17 @@ add_executable(test_host_status_reporter
 target_include_directories(test_host_status_reporter BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Host")
 add_test(NAME host_status_reporter COMMAND test_host_status_reporter)
+add_executable(test_host_dispatch
+    test_host_dispatch.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Host/host_dispatch.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_protocol.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_watchdog.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_status_reporter.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c")
+target_include_directories(test_host_dispatch BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/BSP/Host"
+    "${REPO_ROOT}/Core/BSP/Motor")
+add_test(NAME host_dispatch COMMAND test_host_dispatch)
