@@ -75,37 +75,6 @@ static bool command_requires_heartbeat(uint8_t command)
     }
 }
 
-static uint16_t map_motor_result(int result)
-{
-    switch (result) {
-    case MOTOR_OK:
-        return HOST_PROTOCOL_RESULT_OK;
-    case MOTOR_ERR_INVALID:
-        return HOST_PROTOCOL_RESULT_INVALID_PARAMETER;
-    case MOTOR_ERR_NOT_INITIALIZED:
-        return HOST_PROTOCOL_RESULT_NOT_INITIALIZED;
-    case MOTOR_ERR_NOT_IMPLEMENTED:
-        return HOST_PROTOCOL_RESULT_NOT_SUPPORTED;
-    case MOTOR_ERR_TIMEOUT:
-        return HOST_PROTOCOL_RESULT_TIMEOUT;
-    case MOTOR_ERR_IO:
-        return HOST_PROTOCOL_RESULT_COMMUNICATION;
-    case MOTOR_ERR_PROTOCOL:
-        return HOST_PROTOCOL_RESULT_PROTOCOL;
-    case MOTOR_ERR_DEVICE:
-        return HOST_PROTOCOL_RESULT_DEVICE_REJECTED;
-    case MOTOR_ERR_BUSY:
-        return HOST_PROTOCOL_RESULT_BUSY;
-    case MOTOR_ERR_RANGE:
-        return HOST_PROTOCOL_RESULT_RANGE;
-    case MOTOR_ERR_FAULT:
-        return HOST_PROTOCOL_RESULT_FAULT;
-    default:
-        /* 未知内部错误按通信失败处理，不把负值直接转成协议码。 */
-        return HOST_PROTOCOL_RESULT_COMMUNICATION;
-    }
-}
-
 static uint16_t map_watchdog_result(int result)
 {
     switch (result) {
@@ -252,10 +221,13 @@ static uint16_t completion_result(
     if (completion == NULL) {
         return HOST_PROTOCOL_RESULT_INVALID_PARAMETER;
     }
+    if (completion->cancelled) {
+        return completion->cancel_protocol_result;
+    }
     if (completion->protocol_result_valid) {
         return completion->protocol_result;
     }
-    return map_motor_result(completion->motor_result);
+    return host_motor_job_map_motor_result(completion->motor_result);
 }
 
 static int build_device_info_response(
@@ -406,6 +378,10 @@ static int build_status_response(
         return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
     }
 
+    if (completion_result(completion) != HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response, completion_result(completion));
+    }
+
     memset(&snapshot, 0, sizeof(snapshot));
     snapshot.result = completion_result(completion);
     if (completion->status_valid) {
@@ -439,7 +415,7 @@ static int build_stop_all_response(
     }
 
     for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
-        axis_results[axis] = map_motor_result(completion->stop_results[axis]);
+        axis_results[axis] = host_motor_job_map_motor_result(completion->stop_results[axis]);
         if (axis_results[axis] != HOST_PROTOCOL_RESULT_OK) {
             overall = HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK;
         }
@@ -629,8 +605,8 @@ int host_dispatch_prepare(
             return HOST_PROTOCOL_OK;
         }
         if (operation == HOST_MOTOR_JOB_MOVE_ABSOLUTE &&
-            job->argument.position == 0) {
-            /* 绝对位置 0 在设备协议中是明确的非法输入；不排队。 */
+            request->axis != 3U && job->argument.position == 0) {
+            /* PMC006B6 禁止绝对位置 0；YZ-AIM 允许回到绝对零点。 */
             completion_set_protocol_result(completion, HOST_PROTOCOL_RESULT_RANGE);
             return HOST_PROTOCOL_OK;
         }
@@ -705,6 +681,16 @@ int host_dispatch_complete(
                              completion->sequence, completion->command,
                              completion->axis);
     result = completion_result(completion);
+
+    /* 被安全路径取消的 Job 未执行任何设备事务，只返回取消结果；
+     * 不能按 GET_STATUS/GET_MODE 等成功响应格式拼出伪造数据。 */
+    if (completion->cancelled) {
+        ret = response_set_result(response, result);
+        if (ret != HOST_PROTOCOL_OK) {
+            return ret;
+        }
+        return finish_response(response, has_response);
+    }
 
     switch (completion->operation) {
     case HOST_MOTOR_JOB_DEVICE_INFO:

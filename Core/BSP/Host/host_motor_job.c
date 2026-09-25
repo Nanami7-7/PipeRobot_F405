@@ -69,8 +69,10 @@ static int job_argument_result(const struct host_motor_job *job)
     case HOST_MOTOR_JOB_SET_VELOCITY:
         return MOTOR_OK;
     case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
-        /* PMC006B6 和当前 Host 协议都约定绝对位置 0 不是有效命令。 */
-        return job->argument.position == 0 ? MOTOR_ERR_RANGE : MOTOR_OK;
+        /* PMC006B6 禁止绝对位置 0；YZ-AIM 允许回到绝对零点。 */
+        return (job->axis != 3U && job->argument.position == 0)
+                   ? MOTOR_ERR_RANGE
+                   : MOTOR_OK;
     case HOST_MOTOR_JOB_SET_MODE:
         return host_motor_job_mode_is_valid(job->argument.mode)
                    ? MOTOR_OK
@@ -115,18 +117,40 @@ static int execute_single_motor_job(
         break;
     case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
         result = motor_move_absolute(motor, job->argument.position);
+        if (result == MOTOR_OK) {
+            completion->target_position = job->argument.position;
+            completion->target_position_valid = true;
+        }
         break;
     case HOST_MOTOR_JOB_SET_VELOCITY:
         result = motor_set_velocity(motor, job->argument.velocity);
+        if (result == MOTOR_OK) {
+            completion->target_velocity = job->argument.velocity;
+            completion->target_velocity_valid = true;
+        }
         break;
     case HOST_MOTOR_JOB_GET_STATUS:
         /* 编码器是附加字段；其失败不能覆盖主状态读取结果。 */
         completion->encoder_position = 0;
         completion->encoder_position_valid = false;
+        completion->actual_position = 0;
+        completion->actual_position_valid = false;
+        completion->actual_velocity = 0;
+        completion->actual_velocity_valid = false;
         completion->status_valid = false;
         result = motor_get_status(motor, &completion->status);
         if (result == MOTOR_OK) {
             completion->status_valid = true;
+            if ((completion->status.valid_fields &
+                 MOTOR_STATUS_VALID_POSITION) != 0U) {
+                completion->actual_position = completion->status.position;
+                completion->actual_position_valid = true;
+            }
+            if ((completion->status.valid_fields &
+                 MOTOR_STATUS_VALID_VELOCITY) != 0U) {
+                completion->actual_velocity = completion->status.velocity;
+                completion->actual_velocity_valid = true;
+            }
             if (motor_has_capability(motor, MOTOR_CAP_GET_ENCODER_POSITION) &&
                 motor_get_encoder_position(
                     motor, &completion->encoder_position) == MOTOR_OK) {
@@ -257,6 +281,135 @@ bool host_motor_job_mode_is_valid(uint32_t mode)
            mode == HOST_PROTOCOL_MODE_PV;
 }
 
+uint8_t host_motor_job_operation_flags(
+    enum host_motor_job_operation operation)
+{
+    switch (operation) {
+    case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
+        return HOST_MOTOR_JOB_OPERATION_SAFETY;
+    case HOST_MOTOR_JOB_DISABLE:
+    case HOST_MOTOR_JOB_STOP:
+    case HOST_MOTOR_JOB_STOP_ALL:
+        return HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR |
+               HOST_MOTOR_JOB_OPERATION_SAFETY;
+    case HOST_MOTOR_JOB_ENABLE:
+    case HOST_MOTOR_JOB_MOVE_RELATIVE:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
+    case HOST_MOTOR_JOB_SET_VELOCITY:
+    case HOST_MOTOR_JOB_GET_STATUS:
+    case HOST_MOTOR_JOB_GET_MODE:
+    case HOST_MOTOR_JOB_SET_MODE:
+        return HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR;
+    case HOST_MOTOR_JOB_NONE:
+    case HOST_MOTOR_JOB_DEVICE_INFO:
+    case HOST_MOTOR_JOB_HEARTBEAT:
+    default:
+        return HOST_MOTOR_JOB_OPERATION_NONE;
+    }
+}
+
+bool host_motor_job_operation_requires_motor(
+    enum host_motor_job_operation operation)
+{
+    return (host_motor_job_operation_flags(operation) &
+            HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR) != 0U;
+}
+
+bool host_motor_job_operation_is_safety(
+    enum host_motor_job_operation operation)
+{
+    return (host_motor_job_operation_flags(operation) &
+            HOST_MOTOR_JOB_OPERATION_SAFETY) != 0U;
+}
+
+uint16_t host_motor_job_map_motor_result(int motor_result)
+{
+    switch (motor_result) {
+    case MOTOR_OK:
+        return HOST_PROTOCOL_RESULT_OK;
+    case MOTOR_ERR_INVALID:
+        return HOST_PROTOCOL_RESULT_INVALID_PARAMETER;
+    case MOTOR_ERR_NOT_INITIALIZED:
+        return HOST_PROTOCOL_RESULT_NOT_INITIALIZED;
+    case MOTOR_ERR_NOT_IMPLEMENTED:
+        return HOST_PROTOCOL_RESULT_NOT_SUPPORTED;
+    case MOTOR_ERR_TIMEOUT:
+        return HOST_PROTOCOL_RESULT_TIMEOUT;
+    case MOTOR_ERR_IO:
+        return HOST_PROTOCOL_RESULT_COMMUNICATION;
+    case MOTOR_ERR_PROTOCOL:
+        return HOST_PROTOCOL_RESULT_PROTOCOL;
+    case MOTOR_ERR_DEVICE:
+        return HOST_PROTOCOL_RESULT_DEVICE_REJECTED;
+    case MOTOR_ERR_BUSY:
+        return HOST_PROTOCOL_RESULT_BUSY;
+    case MOTOR_ERR_RANGE:
+        return HOST_PROTOCOL_RESULT_RANGE;
+    case MOTOR_ERR_FAULT:
+        return HOST_PROTOCOL_RESULT_FAULT;
+    default:
+        /* 未知内部错误不能直接把负值当作协议结果码。 */
+        return HOST_PROTOCOL_RESULT_COMMUNICATION;
+    }
+}
+
+uint16_t host_motor_job_cancel_reason_to_protocol_result(
+    enum host_motor_job_cancel_reason reason)
+{
+    switch (reason) {
+    case HOST_MOTOR_JOB_CANCEL_WATCHDOG:
+        return HOST_PROTOCOL_RESULT_WATCHDOG_LATCHED;
+    case HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED:
+    case HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED:
+        return HOST_PROTOCOL_RESULT_COMMAND_CANCELLED;
+    default:
+        return HOST_PROTOCOL_RESULT_PROTOCOL;
+    case HOST_MOTOR_JOB_CANCEL_NONE:
+        return HOST_PROTOCOL_RESULT_OK;
+    }
+}
+
+void host_motor_completion_mark_cancelled(
+    struct host_motor_completion *completion,
+    enum host_motor_job_cancel_reason reason)
+{
+    uint8_t axis;
+
+    if (completion == NULL) {
+        return;
+    }
+
+    completion->cancelled = true;
+    completion->cancel_reason = reason;
+    completion->cancel_protocol_result =
+        host_motor_job_cancel_reason_to_protocol_result(reason);
+    completion->protocol_result_valid = true;
+    completion->protocol_result = completion->cancel_protocol_result;
+    completion->motor_result = MOTOR_ERR_BUSY;
+
+    /* 被取消的 Job 没有完成任何事务，不能暴露旧的状态、编码器、
+     * 目标值或实际反馈值。 */
+    memset(&completion->status, 0, sizeof(completion->status));
+    completion->status_valid = false;
+    completion->encoder_position = 0;
+    completion->encoder_position_valid = false;
+    completion->target_position = 0;
+    completion->target_position_valid = false;
+    completion->actual_position = 0;
+    completion->actual_position_valid = false;
+    completion->target_velocity = 0;
+    completion->target_velocity_valid = false;
+    completion->actual_velocity = 0;
+    completion->actual_velocity_valid = false;
+    completion->mode = 0U;
+    completion->mode_valid = false;
+    completion->device_info_count = 0U;
+    memset(completion->device_info, 0, sizeof(completion->device_info));
+    for (axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
+        completion->stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
+    }
+}
+
 int host_motor_job_execute(
     const struct host_motor_job *job,
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
@@ -322,10 +475,7 @@ int host_motor_job_execute(
         return result;
     }
 
-    if (job->operation == HOST_MOTOR_JOB_DEVICE_INFO ||
-        job->operation == HOST_MOTOR_JOB_HEARTBEAT ||
-        job->operation == HOST_MOTOR_JOB_CLEAR_WATCHDOG ||
-        job->operation == HOST_MOTOR_JOB_NONE) {
+    if (!host_motor_job_operation_requires_motor(job->operation)) {
         completion->motor_result = MOTOR_ERR_INVALID;
         return MOTOR_ERR_INVALID;
     }

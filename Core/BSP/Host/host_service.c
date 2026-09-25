@@ -3,6 +3,7 @@
  * @brief   USART1 主机协议的任务级业务编排。
  */
 #include "host_service.h"
+#include "host_status_reporter.h"
 
 #include <string.h>
 
@@ -109,7 +110,34 @@ static int publish_status_frame(struct host_service *service,
         return HOST_PROTOCOL_ERR_CALLBACK;
     }
 
-    /* 状态上报沿用 GET_STATUS 的 40 字节 payload，只改变帧类型。 */
+    /*
+     * type=0x82 状态上报必须始终携带固定 40 字节 payload。GET_STATUS
+     * 失败时，普通响应只携带 result:u16；这里将该错误结果重新包装为
+     * 固定状态块，并清除所有业务有效位，避免上位机把缺失数据的 0 当成
+     * 真实测量值。
+     */
+    if (response.payload_length != HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE) {
+        struct host_status_reporter_snapshot snapshot = {0};
+        uint16_t result;
+
+        if (response.payload_length != sizeof(result)) {
+            return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        result = (uint16_t)response.payload[0] |
+                 (uint16_t)((uint16_t)response.payload[1] << 8U);
+        snapshot.result = result;
+        snapshot.watchdog_state_valid =
+            host_watchdog_is_ready(&service->watchdog) ||
+            host_watchdog_is_latched(&service->watchdog);
+        snapshot.watchdog_latched = host_watchdog_is_latched(&service->watchdog);
+        ret = host_status_reporter_build_payload(
+            &snapshot, response.payload, sizeof(response.payload));
+        if (ret != HOST_PROTOCOL_OK) {
+            return ret;
+        }
+        response.payload_length = HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE;
+    }
+
     response.type = HOST_PROTOCOL_TYPE_STATUS;
     response.sequence = service->next_status_sequence++;
     return host_transport_enqueue_tx_frame(

@@ -307,6 +307,27 @@ static int test_status_and_response_contracts(void)
     CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) == HOST_PROTOCOL_OK);
     CHECK(length == HOST_PROTOCOL_FIXED_OVERHEAD + sizeof(status_payload));
 
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 100U,
+                             HOST_PROTOCOL_CMD_GET_STATUS, 3U);
+    frame.payload_length = 2U;
+    frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_BUSY & 0xFFU);
+    frame.payload[1] = (uint8_t)(HOST_PROTOCOL_RESULT_BUSY >> 8U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_OK & 0xFFU);
+    frame.payload[1] = (uint8_t)(HOST_PROTOCOL_RESULT_OK >> 8U);
+    CHECK(host_protocol_validate_frame(&frame) ==
+          HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 100U,
+                             HOST_PROTOCOL_CMD_STOP_ALL, 0U);
+    frame.payload_length = 2U;
+    frame.payload[0] =
+        (uint8_t)(HOST_PROTOCOL_RESULT_COMMAND_CANCELLED & 0xFFU);
+    frame.payload[1] =
+        (uint8_t)(HOST_PROTOCOL_RESULT_COMMAND_CANCELLED >> 8U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
     host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 101U,
                              HOST_PROTOCOL_CMD_GET_MODE, 1U);
     frame.payload_length = sizeof(mode_error_payload);

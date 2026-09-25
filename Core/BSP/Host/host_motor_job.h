@@ -38,6 +38,31 @@ enum host_motor_job_operation {
     HOST_MOTOR_JOB_SET_MODE
 };
 
+/*
+ * Job 调度属性。它们只描述调度语义，不描述任何设备寄存器。
+ *
+ * REQUIRES_MOTOR 表示该操作必须由 MotorControlTask 调用 motor_*()；
+ * SAFETY 表示该操作应进入安全优先路径。HEARTBEAT 不进入 Job 队列，
+ * CLEAR_WATCHDOG 虽不访问电机，但仍属于安全控制路径。
+ */
+enum host_motor_job_operation_flags {
+    HOST_MOTOR_JOB_OPERATION_NONE = 0U,
+    HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR = (1U << 0),
+    HOST_MOTOR_JOB_OPERATION_SAFETY = (1U << 1)
+};
+
+/*
+ * 队列中的 Job 被尚未开始的安全操作取消时使用的公开原因。
+ * 这些原因不是 motor_result；对应的 Host 协议结果通过
+ * host_motor_job_cancel_reason_to_protocol_result() 获取。
+ */
+enum host_motor_job_cancel_reason {
+    HOST_MOTOR_JOB_CANCEL_NONE = 0,
+    HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED,
+    HOST_MOTOR_JOB_CANCEL_WATCHDOG,
+    HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED
+};
+
 union host_motor_job_argument {
     int64_t position;
     int32_t velocity;
@@ -92,6 +117,34 @@ struct host_motor_completion {
     /* 状态响应所需的不可变看门狗状态快照。 */
     bool watchdog_state_valid;
     bool watchdog_latched;
+
+    /*
+     * Stage 2 值语义：目标值和实际反馈值严格分离。
+     *
+     * target_position 仅在绝对位置命令成功提交后有效。相对位置命令
+     * 的参数仍保留在 Job->argument.position 中，它是相对位移，不伪装
+     * 成绝对目标位置。
+     *
+     * actual_position/actual_velocity 只来自成功的状态读取，并分别受
+     * MOTOR_STATUS_VALID_POSITION/VELOCITY 约束。失败事务不会置位这些
+     * valid 标志，也不会暴露旧值。
+     */
+    bool target_position_valid;
+    int64_t target_position;
+    bool actual_position_valid;
+    int64_t actual_position;
+    bool target_velocity_valid;
+    int32_t target_velocity;
+    bool actual_velocity_valid;
+    int32_t actual_velocity;
+
+    /*
+     * 尚未开始执行的 Job 可被安全路径取消。cancel_protocol_result 是
+     * 已有 Host 协议结果码，不与 protocol_result 或 motor_result 混用。
+     */
+    bool cancelled;
+    enum host_motor_job_cancel_reason cancel_reason;
+    uint16_t cancel_protocol_result;
 };
 
 void host_motor_job_init(struct host_motor_job *job);
@@ -105,6 +158,34 @@ uint16_t host_motor_job_capability_result(
     enum host_motor_job_operation operation);
 
 bool host_motor_job_mode_is_valid(uint32_t mode);
+
+/* 纯函数：供后续 Worker 决定是否入电机队列和安全队列。 */
+uint8_t host_motor_job_operation_flags(
+    enum host_motor_job_operation operation);
+bool host_motor_job_operation_requires_motor(
+    enum host_motor_job_operation operation);
+bool host_motor_job_operation_is_safety(
+    enum host_motor_job_operation operation);
+
+/*
+ * 统一的内部错误到 Host 结果边界。该函数只转换 motor_result，不能
+ * 接收或读取 protocol_result，避免两个错误层混在一起。
+ */
+uint16_t host_motor_job_map_motor_result(int motor_result);
+
+/* 将公开取消原因映射到 Host 协议结果码。主动取消使用 COMMAND_CANCELLED，
+ * 看门狗取消使用 WATCHDOG_LATCHED。 */
+uint16_t host_motor_job_cancel_reason_to_protocol_result(
+    enum host_motor_job_cancel_reason reason);
+
+/*
+ * 标记一个已经建立 Completion 元数据、但尚未开始电机事务的 Job 被取消。
+ * 函数不会把取消伪装成 motor 成功；调用者必须先将 completion.valid 置为
+ * true 并填入 operation/sequence/command/axis。
+ */
+void host_motor_completion_mark_cancelled(
+    struct host_motor_completion *completion,
+    enum host_motor_job_cancel_reason reason);
 
 /*
  * 执行一个已经由 host_dispatch_prepare 校验过的 Job。

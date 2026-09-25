@@ -33,9 +33,12 @@ struct fake_motor {
     unsigned encoder_get_calls;
     bool invalid_mode_readback;
     int stop_result;
+    int status_result;
     int encoder_result;
     int64_t last_position;
     int32_t last_velocity;
+    int64_t actual_position;
+    int32_t actual_velocity;
     int64_t encoder_position;
 };
 
@@ -133,13 +136,16 @@ static int fake_get_status(struct motor_base *base, struct motor_status *status)
         return MOTOR_ERR_INVALID;
     }
     ++motor->status_get_calls;
+    if (motor->status_result != MOTOR_OK) {
+        return motor->status_result;
+    }
     memset(status, 0, sizeof(*status));
     status->valid_fields = MOTOR_STATUS_VALID_POSITION |
                            MOTOR_STATUS_VALID_VELOCITY |
                            MOTOR_STATUS_VALID_ALARM;
     status->state_flags = MOTOR_STATE_ENABLED;
-    status->position = motor->last_position;
-    status->velocity = motor->last_velocity;
+    status->position = motor->actual_position;
+    status->velocity = motor->actual_velocity;
     status->alarm_code = 0U;
     return MOTOR_OK;
 }
@@ -233,7 +239,10 @@ static int fake_motor_start(struct fake_motor *motor, unsigned index)
     memset(motor, 0, sizeof(*motor));
     motor->mode = HOST_PROTOCOL_MODE_POSITION;
     motor->stop_result = MOTOR_OK;
+    motor->status_result = MOTOR_OK;
     motor->encoder_result = MOTOR_ERR_NOT_IMPLEMENTED;
+    motor->actual_position = INT64_C(700);
+    motor->actual_velocity = INT32_C(-12);
     motor->encoder_position = INT64_C(4321);
     (void)snprintf(name, sizeof(name), "fake-%u", index + 1U);
     s_fake_motors[index] = motor;
@@ -295,6 +304,12 @@ static int test_job_execute_contracts(void)
     struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT];
     struct host_motor_job job;
     struct host_motor_completion completion;
+    struct host_dispatch dispatch;
+    struct host_watchdog watchdog;
+    struct host_protocol_frame request;
+    struct host_protocol_frame response;
+    bool needs_execution;
+    bool has_response;
     unsigned before;
     int ret;
 
@@ -340,9 +355,7 @@ static int test_job_execute_contracts(void)
     CHECK(has_response);
     CHECK(response_result(&response, HOST_PROTOCOL_RESULT_OK));
 
-    /* 绝对位置 0 必须在执行层被拒绝且不能触发驱动调用。当前实现返回
-     * MOTOR_ERR_INVALID；这里按已确认协议契约锁定 MOTOR_ERR_RANGE，运行
-     * 该测试可以直接暴露生产实现尚未收敛的缺口。 */
+    /* 绝对位置 0 必须在执行层被拒绝且不能触发驱动调用。 */
     host_motor_job_init(&job);
     job.valid = true;
     job.operation = HOST_MOTOR_JOB_MOVE_ABSOLUTE;
@@ -354,6 +367,21 @@ static int test_job_execute_contracts(void)
     CHECK(ret == MOTOR_ERR_RANGE);
     CHECK(completion.motor_result == MOTOR_ERR_RANGE);
     CHECK(motors[0].absolute_calls == before);
+
+    /* YZ-AIM 允许用绝对位置 0 回到零点；不能复用 PMC006B6 的限制。 */
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_MOVE_ABSOLUTE;
+    job.command = HOST_PROTOCOL_CMD_MOVE_ABSOLUTE;
+    job.axis = 3U;
+    job.argument.position = 0;
+    before = motors[2].absolute_calls;
+    ret = host_motor_job_execute(&job, axes, &completion);
+    CHECK(ret == MOTOR_OK);
+    CHECK(completion.motor_result == MOTOR_OK);
+    CHECK(completion.target_position_valid);
+    CHECK(completion.target_position == 0);
+    CHECK(motors[2].absolute_calls == before + 1U);
 
     /* 非法轴和未初始化轴都不得调用任何 fake motor；执行层区分
      * 非法轴和合法但未初始化的轴。 */
@@ -405,8 +433,8 @@ static int test_job_execute_contracts(void)
     CHECK(motors[0].mode_get_calls == before + 1U);
     CHECK(completion.mode_valid && completion.mode == HOST_PROTOCOL_MODE_PV);
 
-    /* STOP_ALL 的 execute 结果保留逐轴内部错误；整体协议聚合需要
-     * host_dispatch_complete()，但该函数当前尚未实现。 */
+    /* STOP_ALL 的 execute 结果保留逐轴内部错误；整体协议聚合由
+     * host_dispatch_complete() 负责。 */
     motors[1].stop_result = MOTOR_ERR_IO;
     host_motor_job_init(&job);
     job.valid = true;
@@ -417,6 +445,157 @@ static int test_job_execute_contracts(void)
     CHECK(completion.stop_results[0] == MOTOR_OK);
     CHECK(completion.stop_results[1] == MOTOR_ERR_IO);
     CHECK(completion.stop_results[2] == MOTOR_OK);
+    return 0;
+}
+
+static int test_feedback_validity_and_failed_transaction(void)
+{
+    struct fake_motor motors[3];
+    struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT];
+    struct host_motor_job job;
+    struct host_motor_completion completion;
+
+    fake_freertos_reset();
+    fake_motor_reset_all();
+    CHECK(fake_motor_start(&motors[0], 0U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[1], 1U) == MOTOR_OK);
+    CHECK(fake_motor_start(&motors[2], 2U) == MOTOR_OK);
+    axes[0] = &motors[0].base;
+    axes[1] = &motors[1].base;
+    axes[2] = &motors[2].base;
+
+    /* 目标命令只记录目标值；不能伪造实际反馈有效位或实际位置。 */
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_MOVE_RELATIVE;
+    job.command = HOST_PROTOCOL_CMD_MOVE_RELATIVE;
+    job.axis = 1U;
+    job.argument.position = INT64_C(1234);
+    completion.status_valid = true;
+    completion.status.position = INT64_C(9999);
+    completion.encoder_position_valid = true;
+    completion.encoder_position = INT64_C(8888);
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_OK);
+    CHECK(motors[0].last_position == INT64_C(1234));
+    CHECK(motors[0].actual_position == INT64_C(700));
+    CHECK(!completion.status_valid);
+    CHECK(!completion.encoder_position_valid);
+    CHECK(completion.status.position == 0);
+    CHECK(completion.encoder_position == 0);
+
+    /* 状态读取返回实际反馈；它与上一条目标值保持分离。 */
+    motors[0].encoder_result = MOTOR_OK;
+    motors[0].encoder_position = INT64_C(4321);
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_GET_STATUS;
+    job.command = HOST_PROTOCOL_CMD_GET_STATUS;
+    job.axis = 1U;
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_OK);
+    CHECK(completion.status_valid);
+    CHECK(completion.status.position == INT64_C(700));
+    CHECK(completion.status.velocity == INT32_C(-12));
+    CHECK(completion.encoder_position_valid);
+    CHECK(completion.encoder_position == INT64_C(4321));
+    CHECK(motors[0].last_position == INT64_C(1234));
+
+    /* 主状态事务失败时，不保留旧 status/encoder 值，也不设置有效位。 */
+    motors[0].status_result = MOTOR_ERR_IO;
+    completion.status_valid = true;
+    completion.status.position = INT64_C(7777);
+    completion.encoder_position_valid = true;
+    completion.encoder_position = INT64_C(6666);
+    CHECK(host_motor_job_execute(&job, axes, &completion) == MOTOR_ERR_IO);
+    CHECK(!completion.status_valid);
+    CHECK(!completion.encoder_position_valid);
+    CHECK(completion.status.valid_fields == 0U);
+    CHECK(completion.status.position == 0);
+    CHECK(completion.status.velocity == 0);
+    CHECK(completion.encoder_position == 0);
+    CHECK(motors[0].last_position == INT64_C(1234));
+
+    (void)motor_deinit(&motors[2].base);
+    (void)motor_deinit(&motors[1].base);
+    (void)motor_deinit(&motors[0].base);
+    return 0;
+}
+
+static int test_invalid_completion_semantics(void)
+{
+    struct host_motor_completion completion;
+    struct host_motor_job job;
+    struct host_protocol_frame response;
+    bool has_response = true;
+
+    host_motor_completion_init(&completion);
+    completion.protocol_result_valid = true;
+    completion.protocol_result = HOST_PROTOCOL_RESULT_OK;
+    CHECK(host_dispatch_complete(&completion, &response, &has_response) ==
+          HOST_PROTOCOL_ERR_INVALID_ARGUMENT);
+    CHECK(!has_response);
+
+    host_motor_job_init(&job);
+    CHECK(host_motor_job_execute(NULL, NULL, &completion) == MOTOR_ERR_INVALID);
+    CHECK(!completion.valid);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_INITIALIZED);
+    CHECK(completion.response_required);
+
+    job.valid = false;
+    CHECK(host_motor_job_execute(&job, NULL, &completion) == MOTOR_ERR_INVALID);
+    CHECK(!completion.valid);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_INITIALIZED);
+    return 0;
+}
+
+static int test_cancelled_completion_semantics(void)
+{
+    struct host_motor_completion completion;
+    struct host_protocol_frame response;
+    bool has_response = false;
+
+    host_motor_completion_init(&completion);
+    completion.valid = true;
+    completion.operation = HOST_MOTOR_JOB_GET_STATUS;
+    completion.sequence = 0x1234U;
+    completion.command = HOST_PROTOCOL_CMD_GET_STATUS;
+    completion.axis = 1U;
+    completion.status_valid = true;
+    completion.status.position = INT64_C(9001);
+    completion.actual_position_valid = true;
+    completion.actual_position = INT64_C(9001);
+
+    host_motor_completion_mark_cancelled(
+        &completion, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+    CHECK(completion.cancelled);
+    CHECK(completion.cancel_reason == HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+    CHECK(completion.protocol_result_valid);
+    CHECK(completion.protocol_result ==
+          HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
+    CHECK(completion.cancel_protocol_result ==
+          HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
+    CHECK(!completion.status_valid);
+    CHECK(!completion.actual_position_valid);
+
+    /* 即使原操作是 GET_STATUS，被取消时也只能返回 result:u16，
+     * 不能拼出 40 字节状态数据。 */
+    CHECK(host_dispatch_complete(&completion, &response, &has_response) ==
+          HOST_PROTOCOL_OK);
+    CHECK(has_response);
+    CHECK(response.payload_length == 2U);
+    CHECK(response_result(&response, HOST_PROTOCOL_RESULT_COMMAND_CANCELLED));
+
+    host_motor_completion_init(&completion);
+    completion.valid = true;
+    completion.operation = HOST_MOTOR_JOB_MOVE_RELATIVE;
+    completion.sequence = 2U;
+    completion.command = HOST_PROTOCOL_CMD_MOVE_RELATIVE;
+    completion.axis = 2U;
+    host_motor_completion_mark_cancelled(
+        &completion, HOST_MOTOR_JOB_CANCEL_WATCHDOG);
+    CHECK(completion.protocol_result == HOST_PROTOCOL_RESULT_WATCHDOG_LATCHED);
+    CHECK(host_motor_job_cancel_reason_to_protocol_result(
+              HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED) ==
+          HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
     return 0;
 }
 
@@ -812,6 +991,9 @@ static int test_watchdog_latch_stop_all_and_unknown(void)
 int main(void)
 {
     CHECK(test_job_execute_contracts() == 0);
+    CHECK(test_feedback_validity_and_failed_transaction() == 0);
+    CHECK(test_invalid_completion_semantics() == 0);
+    CHECK(test_cancelled_completion_semantics() == 0);
     CHECK(test_completion_reinitialization() == 0);
     CHECK(test_dispatch_commands_and_mode() == 0);
     CHECK(test_capability_contracts() == 0);

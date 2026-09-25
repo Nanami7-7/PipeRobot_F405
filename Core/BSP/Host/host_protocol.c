@@ -173,11 +173,25 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
         }
         return HOST_PROTOCOL_OK;
     case HOST_PROTOCOL_CMD_STOP_ALL:
-        return frame->payload_length == 8U
-                   ? HOST_PROTOCOL_OK
-                   : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        /* A STOP_ALL that already started keeps per-axis results. A queued
+         * cancellation only returns its cancellation result. */
+        if (frame->payload_length == 8U) {
+            return HOST_PROTOCOL_OK;
+        }
+        if (frame->payload_length == 2U &&
+            (result == HOST_PROTOCOL_RESULT_COMMAND_CANCELLED ||
+             result == HOST_PROTOCOL_RESULT_WATCHDOG_LATCHED)) {
+            return HOST_PROTOCOL_OK;
+        }
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
     case HOST_PROTOCOL_CMD_GET_STATUS:
-        return frame->payload_length == 40U
+        /* Only a successful response carries a status block. */
+        if (result == HOST_PROTOCOL_RESULT_OK) {
+            return frame->payload_length == 40U
+                       ? HOST_PROTOCOL_OK
+                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        return frame->payload_length == 2U
                    ? HOST_PROTOCOL_OK
                    : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
     case HOST_PROTOCOL_CMD_GET_MODE:

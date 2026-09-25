@@ -12,6 +12,8 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "Docs" / "上位机设计.md"
 
+RESULT_COMMAND_CANCELLED = 0x0012
+
 COMMANDS = {
     0x01: "GET_DEVICE_INFO",
     0x02: "HEARTBEAT",
@@ -270,6 +272,19 @@ def require_frame(frames, description: str, **kwargs):
     return frame
 
 
+def validate_cancellation_result_code(frames) -> None:
+    # COMMAND_CANCELLED 是稳定的协议码；如果文档出现该结果，必须使用 0x0012。
+    for frame in frames:
+        if frame["type"] != 0x81:
+            continue
+        payload = frame["packet"][10:-2]
+        if len(payload) >= 2 and u16(payload[:2]) == RESULT_COMMAND_CANCELLED:
+            if frame["command"] not in (0x20, 0x21, 0x22, 0x30, 0x31, 0x50, 0x51):
+                fail(
+                    f"line {frame['line']}: COMMAND_CANCELLED used for an unsupported command"
+                )
+
+
 def validate_pairs(frames) -> None:
     requests = {}
     responses = {}
@@ -512,6 +527,7 @@ def main() -> None:
         fail(f"too few complete example frames found: {len(frames)}")
 
     validate_pairs(frames)
+    validate_cancellation_result_code(frames)
     validate_status_payload_examples(frames)
     validate_semantic_examples(frames)
 
