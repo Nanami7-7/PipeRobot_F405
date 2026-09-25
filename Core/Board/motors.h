@@ -30,7 +30,13 @@ extern struct motor_base *g_motor_stepper_1;
 extern struct motor_base *g_motor_stepper_2;
 extern struct motor_base *g_motor_era;
 
+/*
+ * 初始化共享总线和三个轴。RS485/Modbus 初始化失败返回错误；单个电机
+ * 启动失败不会阻断其他轴，失败轴对应的全局句柄保持 NULL。
+ */
 int motors_board_init(void);
+
+/* 调用前必须停止所有使用电机和共享总线的任务。 */
 int motors_board_deinit(void);
 
 #ifdef __cplusplus

@@ -3,7 +3,8 @@
  * @brief   板级 Modbus 电机实例初始化和回滚处理。
  *
  * 两个步进电机和一个时代电机共享同一个 UART3/RS485 总线对象。
- * 只有全部设备初始化成功后才发布全局基类句柄，避免上层看到半初始化对象。
+ * 每个设备独立初始化；成功的设备发布全局基类句柄，失败的设备保持 NULL，
+ * 这样主机链路仍可诊断并控制其他已成功初始化的轴。
  */
 #include "motors.h"
 
@@ -128,7 +129,10 @@ static int motors_map_bus_error(int ret)
     if (ret == MODBUS_BUS_ERR_DEVICE) return MOTOR_ERR_DEVICE;
     return MOTOR_ERR_IO;
 }
-/* 初始化顺序为共享总线、两个步进电机、时代电机，全部成功后再发布句柄。 */
+/*
+ * 初始化顺序为共享总线、两个步进电机、时代电机。
+ * 单个设备启动失败只隔离该设备；已经成功的设备继续发布并提供服务。
+ */
 int motors_board_init(void)
 {
     int ret;
@@ -143,7 +147,7 @@ int motors_board_init(void)
     if (fully_published) {
         return MOTOR_OK;
     }
-    /* 不覆盖仍存活的内部对象，也不把半发布状态伪装成一次新初始化。 */
+    /* 不覆盖仍存活的内部对象，也不把半发布状态伪装成新初始化。 */
     if (any_published || s_bus_initialized || s_stepper_1_constructed ||
         s_stepper_2_constructed || s_era_constructed) {
         return MOTOR_ERR_BUSY;
@@ -152,6 +156,7 @@ int motors_board_init(void)
     /*
      * Board 层统一拥有 RS485/Modbus 初始化权，避免 FreeRTOS 和 Board
      * 分别初始化同一个 UART。BSP 会真实校验并配置 USART3 的 19200 8N1。
+     * 总线初始化失败属于系统级错误，不能继续启动主机服务。
      */
     ret = BSP_Rs485_Init(BSP_RS485_MODBUS_BAUD, BSP_RS485_MODBUS_PARITY,
                          BSP_RS485_MODBUS_DATA_BITS,
@@ -161,7 +166,7 @@ int motors_board_init(void)
         return motors_rollback(ret);
     }
 
-    /* 三个从站共用 UART3/RS485；所有设备必须使用同一波特率和帧格式。 */
+    /* 三个从站共用 UART3/RS485；所有设备使用同一波特率和帧格式。 */
     ret = modbus_bus_init(&s_modbus_bus, BSP_RS485_DEVICE_NAME,
                           (int)BSP_RS485_MODBUS_BAUD, BSP_RS485_MODBUS_PARITY,
                           BSP_RS485_MODBUS_DATA_BITS, BSP_RS485_MODBUS_STOP_BITS);
@@ -170,33 +175,56 @@ int motors_board_init(void)
     }
     s_bus_initialized = true;
 
+    /*
+     * 设备级 motor_init() 失败后必须立刻回收该对象可能已经创建的资源。
+     * 回收成功后继续尝试其他轴；回收失败则保留构造标志，供停机时重试。
+     * 这里故意不把单轴错误返回给调用者：NULL 句柄会由主机服务映射为
+     * NOT_INITIALIZED，而其他成功轴仍需继续提供服务。
+     */
     ret = motor_stepper_init(&s_motor_stepper_1, s_stepper_1_config.name,
                              &s_stepper_1_config.endpoint,
                              &s_stepper_1_config.stepper_config);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
-    s_stepper_1_constructed = true;
-    ret = motor_init(&s_motor_stepper_1.base);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
+    if (ret == MOTOR_OK) {
+        s_stepper_1_constructed = true;
+        ret = motor_init(&s_motor_stepper_1.base);
+        if (ret == MOTOR_OK) {
+            g_motor_stepper_1 = &s_motor_stepper_1.base;
+        } else {
+            if (motor_deinit(&s_motor_stepper_1.base) == MOTOR_OK) {
+                s_stepper_1_constructed = false;
+            }
+        }
+    }
 
     ret = motor_stepper_init(&s_motor_stepper_2, s_stepper_2_config.name,
                              &s_stepper_2_config.endpoint,
                              &s_stepper_2_config.stepper_config);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
-    s_stepper_2_constructed = true;
-    ret = motor_init(&s_motor_stepper_2.base);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
+    if (ret == MOTOR_OK) {
+        s_stepper_2_constructed = true;
+        ret = motor_init(&s_motor_stepper_2.base);
+        if (ret == MOTOR_OK) {
+            g_motor_stepper_2 = &s_motor_stepper_2.base;
+        } else {
+            if (motor_deinit(&s_motor_stepper_2.base) == MOTOR_OK) {
+                s_stepper_2_constructed = false;
+            }
+        }
+    }
 
     ret = motor_era_init(&s_motor_era, s_era_config.name,
                          &s_era_config.endpoint);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
-    s_era_constructed = true;
-    ret = motor_init(&s_motor_era.base);
-    if (ret != MOTOR_OK) return motors_rollback(ret);
+    if (ret == MOTOR_OK) {
+        s_era_constructed = true;
+        ret = motor_init(&s_motor_era.base);
+        if (ret == MOTOR_OK) {
+            g_motor_era = &s_motor_era.base;
+        } else {
+            if (motor_deinit(&s_motor_era.base) == MOTOR_OK) {
+                s_era_constructed = false;
+            }
+        }
+    }
 
-    /* 只有三个设备和共享总线都成功后才发布基类句柄。 */
-    g_motor_stepper_1 = &s_motor_stepper_1.base;
-    g_motor_stepper_2 = &s_motor_stepper_2.base;
-    g_motor_era = &s_motor_era.base;
     return MOTOR_OK;
 }
 

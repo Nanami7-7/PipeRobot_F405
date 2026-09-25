@@ -93,7 +93,11 @@ void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
   */
 void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN Init */
-  /* Board 层统一初始化 RS485、Modbus 和三台电机。 */
+  /*
+   * Board 层初始化 RS485、Modbus 和三个电机轴。
+   * 总线失败是系统级错误；单轴失败会保留为 NULL 句柄，主机服务仍继续
+   * 启动，以便返回该轴 NOT_INITIALIZED 并诊断其他可用轴。
+   */
   if (motors_board_init() != MOTOR_OK) {
     Error_Handler();
   }
