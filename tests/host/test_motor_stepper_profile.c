@@ -30,6 +30,7 @@ static unsigned s_transaction_calls;
 static uint16_t s_last_write_address;
 static uint16_t s_fake_mode;
 static bool s_fake_mode_write_updates_device;
+static int s_fake_mode_read_error;
 static uint16_t s_fake_controller_state;
 static unsigned s_mode_read_calls;
 static unsigned s_mode_write_calls;
@@ -44,6 +45,7 @@ static void fake_bus_reset(void)
     s_last_write_address = 0U;
     s_fake_mode = MOTOR_STEPPER_MODE_POSITION;
     s_fake_mode_write_updates_device = true;
+    s_fake_mode_read_error = MODBUS_BUS_OK;
     s_fake_controller_state = 0U;
     s_mode_read_calls = 0U;
     s_mode_write_calls = 0U;
@@ -75,6 +77,9 @@ int modbus_bus_read_holding(struct modbus_bus *bus, uint8_t slave_id,
         data[1] = 1234U;
     } else if (count == 1U && address == REG_MODE) {
         ++s_mode_read_calls;
+        if (s_fake_mode_read_error != MODBUS_BUS_OK) {
+            return s_fake_mode_read_error;
+        }
         data[0] = s_fake_mode;
     } else if (count == 1U && address == REG_CONTROLLER_STATE) {
         data[0] = s_fake_controller_state;
@@ -280,6 +285,69 @@ static int test_mode_initialization_uses_actual_device_value(void)
     return 0;
 }
 
+static int test_all_valid_modes_round_trip(void)
+{
+    static const enum motor_stepper_mode modes[] = {
+        MOTOR_STEPPER_MODE_POSITION,
+        MOTOR_STEPPER_MODE_SPEED,
+        MOTOR_STEPPER_MODE_PP,
+        MOTOR_STEPPER_MODE_PV
+    };
+    size_t i;
+
+    for (i = 0U; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+        struct motor_stepper stepper = {0};
+        uint32_t mode = UINT32_MAX;
+        unsigned transactions_before;
+
+        fake_freertos_reset();
+        fake_bus_reset();
+        CHECK(start_stepper_with_modes(
+                  &stepper, MOTOR_STEPPER_CONTROL_OPEN_LOOP,
+                  MOTOR_STEPPER_FEEDBACK_NONE, MOTOR_STEPPER_MODE_POSITION,
+                  MOTOR_STEPPER_MODE_MASK_ALL, 0U) == MOTOR_OK);
+
+        transactions_before = s_transaction_calls;
+        CHECK(motor_set_mode(&stepper.base, modes[i]) == MOTOR_OK);
+        CHECK(s_mode_write_calls == 1U);
+        CHECK(s_last_write_address == REG_MODE);
+        CHECK(s_transaction_calls > transactions_before);
+        CHECK(stepper.cached_mode == (uint32_t)modes[i]);
+        CHECK((stepper.cache_valid_fields & MOTOR_CACHE_VALID_MODE) != 0U);
+
+        /* 写后读回得到的缓存值就是 GET_MODE 返回的设备实际模式。 */
+        CHECK(motor_get_mode(&stepper.base, &mode) == MOTOR_OK);
+        CHECK(mode == (uint32_t)modes[i]);
+        CHECK(s_mode_read_calls == 2U); /* 初始化读取 + 写后读回。 */
+        CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    }
+    return 0;
+}
+
+static int test_invalid_mode_does_not_write(void)
+{
+    struct motor_stepper stepper = {0};
+    unsigned transactions_before;
+    unsigned writes_before;
+
+    fake_freertos_reset();
+    fake_bus_reset();
+    CHECK(start_stepper_with_modes(
+              &stepper, MOTOR_STEPPER_CONTROL_OPEN_LOOP,
+              MOTOR_STEPPER_FEEDBACK_NONE, MOTOR_STEPPER_MODE_POSITION,
+              MOTOR_STEPPER_MODE_MASK_ALL, 0U) == MOTOR_OK);
+    transactions_before = s_transaction_calls;
+    writes_before = s_mode_write_calls;
+
+    CHECK(motor_set_mode(&stepper.base, UINT32_C(2)) == MOTOR_ERR_RANGE);
+    CHECK(s_mode_write_calls == writes_before);
+    CHECK(s_transaction_calls == transactions_before);
+    CHECK(stepper.cached_mode == MOTOR_STEPPER_MODE_POSITION);
+    CHECK((stepper.cache_valid_fields & MOTOR_CACHE_VALID_MODE) != 0U);
+    CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    return 0;
+}
+
 static int test_disallowed_mode_does_not_write(void)
 {
     struct motor_stepper stepper = {0};
@@ -374,6 +442,30 @@ static int test_mode_readback_mismatch_invalidates_cache(void)
 
     CHECK(motor_set_mode(&stepper.base, MOTOR_STEPPER_MODE_SPEED) ==
           MOTOR_ERR_PROTOCOL);
+    CHECK(s_mode_write_calls == 1U);
+    CHECK(s_mode_read_calls == mode_reads_before + 1U);
+    CHECK(stepper.cached_mode == MOTOR_STEPPER_MODE_POSITION);
+    CHECK((stepper.cache_valid_fields & MOTOR_CACHE_VALID_MODE) == 0U);
+    CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    return 0;
+}
+
+static int test_mode_readback_failure_does_not_update_cache(void)
+{
+    struct motor_stepper stepper = {0};
+    unsigned mode_reads_before;
+
+    fake_freertos_reset();
+    fake_bus_reset();
+    CHECK(start_stepper_with_modes(
+              &stepper, MOTOR_STEPPER_CONTROL_OPEN_LOOP,
+              MOTOR_STEPPER_FEEDBACK_NONE, MOTOR_STEPPER_MODE_POSITION,
+              MOTOR_STEPPER_MODE_MASK_ALL, 0U) == MOTOR_OK);
+    mode_reads_before = s_mode_read_calls;
+    s_fake_mode_read_error = MODBUS_BUS_ERR_IO;
+
+    CHECK(motor_set_mode(&stepper.base, MOTOR_STEPPER_MODE_SPEED) ==
+          MOTOR_ERR_IO);
     CHECK(s_mode_write_calls == 1U);
     CHECK(s_mode_read_calls == mode_reads_before + 1U);
     CHECK(stepper.cached_mode == MOTOR_STEPPER_MODE_POSITION);
@@ -496,6 +588,15 @@ int main(void)
     CHECK(test_invalid_profile_combinations() == 0);
     CHECK(test_open_loop_without_feedback_and_absolute_command() == 0);
     CHECK(test_open_loop_hides_declared_feedback() == 0);
+    CHECK(test_mode_initialization_uses_actual_device_value() == 0);
+    CHECK(test_all_valid_modes_round_trip() == 0);
+    CHECK(test_invalid_mode_does_not_write() == 0);
+    CHECK(test_disallowed_mode_does_not_write() == 0);
+    CHECK(test_mode_change_requires_idle() == 0);
+    CHECK(test_mode_write_readback_updates_cache_only_on_success() == 0);
+    CHECK(test_mode_readback_mismatch_invalidates_cache() == 0);
+    CHECK(test_mode_readback_failure_does_not_update_cache() == 0);
+    CHECK(test_mode_configuration_validation() == 0);
     CHECK(test_closed_loop_feedback_capabilities() == 0);
     CHECK(test_absolute_feedback_resolution_profiles() == 0);
     puts("motor stepper profile host tests passed");
