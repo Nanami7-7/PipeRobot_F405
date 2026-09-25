@@ -353,6 +353,20 @@ uint16_t host_motor_job_map_motor_result(int motor_result)
     }
 }
 
+static bool host_motor_job_cancel_reason_is_valid(
+    enum host_motor_job_cancel_reason reason)
+{
+    switch (reason) {
+    case HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED:
+    case HOST_MOTOR_JOB_CANCEL_WATCHDOG:
+    case HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED:
+        return true;
+    case HOST_MOTOR_JOB_CANCEL_NONE:
+    default:
+        return false;
+    }
+}
+
 uint16_t host_motor_job_cancel_reason_to_protocol_result(
     enum host_motor_job_cancel_reason reason)
 {
@@ -362,10 +376,10 @@ uint16_t host_motor_job_cancel_reason_to_protocol_result(
     case HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED:
     case HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED:
         return HOST_PROTOCOL_RESULT_COMMAND_CANCELLED;
-    default:
-        return HOST_PROTOCOL_RESULT_PROTOCOL;
     case HOST_MOTOR_JOB_CANCEL_NONE:
-        return HOST_PROTOCOL_RESULT_OK;
+    default:
+        /* CANCEL_NONE 不是可发布的取消结果，不能伪装成 OK。 */
+        return HOST_PROTOCOL_RESULT_PROTOCOL;
     }
 }
 
@@ -375,7 +389,9 @@ void host_motor_completion_mark_cancelled(
 {
     uint8_t axis;
 
-    if (completion == NULL) {
+    if (completion == NULL ||
+        !host_motor_job_cancel_reason_is_valid(reason) ||
+        completion->cancelled) {
         return;
     }
 

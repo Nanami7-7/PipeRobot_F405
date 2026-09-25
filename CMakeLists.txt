@@ -61,6 +61,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_watchdog.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_status_reporter.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_job.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_worker.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_dispatch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_service.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board/motors.c

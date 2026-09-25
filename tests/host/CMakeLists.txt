@@ -130,3 +130,16 @@ target_include_directories(test_host_service BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Host"
     "${REPO_ROOT}/Core/BSP/Motor")
 add_test(NAME host_service COMMAND test_host_service)
+
+add_executable(test_host_motor_worker
+    test_host_motor_worker.c
+    fake_freertos.c
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_worker.c"
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_job.c"
+    "${REPO_ROOT}/Core/BSP/Motor/motor_base.c")
+target_include_directories(test_host_motor_worker BEFORE PRIVATE
+    "${HOST_STUBS}"
+    "${CMAKE_CURRENT_LIST_DIR}"
+    "${REPO_ROOT}/Core/BSP/Host"
+    "${REPO_ROOT}/Core/BSP/Motor")
+add_test(NAME host_motor_worker COMMAND test_host_motor_worker)
