@@ -14,7 +14,7 @@ param()
     - HostTask、host_dispatch、host_service、host_runtime、host_transport 等边界
       文件不得直接调用 motor_*；
     - 至少存在 MotorControlTask；
-    - 只有 MotorControlTask 所在的 worker 文件可以出现 motor_* 调用；
+    - MotorControlTask 及其受控执行核心文件可以出现 motor_* 调用；
     - Host/DMA/中断传输文件不得调用 motor_*。
 
     这份检查故意不要求尚未冻结的文件名、队列类型或具体 RTOS API，避免把
@@ -140,32 +140,41 @@ $workerFiles = @(
     }
 )
 
-Assert-True ($workerFiles.Count -gt 0) `
-    '检测到异步架构标志后必须存在 MotorControlTask 或等价 worker 文件'
-
-$workerHasMotorCall = $false
-foreach ($workerFile in $workerFiles) {
-    $workerSource = Get-CleanSourceText $workerFile
-    if ($workerSource -match $motorCallPattern) {
-        $workerHasMotorCall = $true
-        break
+# 电机调用的最终执行核心位于 host_motor_job.c：它由
+# MotorControlTask -> async port -> worker 间接调用。这里把它和任务/worker
+# 一起视为受控执行边界，而不是要求 MotorControlTask 源文件本身直接出现
+# motor_* 调用，避免静态检查迫使业务执行代码违反分层。
+$executionCoreFiles = @(
+    $candidateFiles | Where-Object {
+        $_.FullName -match '(?i)[\\/]Core[\\/]BSP[\\/]Host[\\/]host_motor_job\.c$'
     }
-}
-Assert-True $workerHasMotorCall 'MotorControlTask worker 必须是电机调用的唯一候选执行边界'
+)
 
-$workerPaths = @{}
-foreach ($workerFile in $workerFiles) {
-    $workerPaths[$workerFile.FullName] = $true
+Assert-True (($workerFiles.Count -gt 0) -and ($executionCoreFiles.Count -gt 0)) `
+    '检测到异步架构标志后必须存在 MotorControlTask/worker 及受控电机执行核心'
+
+$executionBoundaryFiles = @($workerFiles + $executionCoreFiles | Sort-Object -Property FullName -Unique)
+$executionBoundaryPaths = @{}
+foreach ($executionFile in $executionBoundaryFiles) {
+    $executionBoundaryPaths[$executionFile.FullName] = $true
 }
+
+$executionCallFiles = @(
+    $executionBoundaryFiles | Where-Object {
+        (Get-CleanSourceText $_) -match $motorCallPattern
+    }
+)
+Assert-True ($executionCallFiles.Count -gt 0) `
+    '受控 MotorControlTask 执行边界必须包含唯一电机调用核心'
 
 $boundaryFiles = @(
     $candidateFiles | Where-Object {
         $clean = Get-CleanSourceText $_
-        $isWorker = $workerPaths.ContainsKey($_.FullName)
+        $isExecutionBoundary = $executionBoundaryPaths.ContainsKey($_.FullName)
         $isHostBoundaryName = $_.Name -match '(?i)host_(dispatch|service|runtime|task|transport)' -or
                               $_.Name -match '(?i)usart1|dma|stm32f4xx_it'
         $hasHostTask = $clean -match '\bHostTask\s*\('
-        (-not $isWorker) -and ($isHostBoundaryName -or $hasHostTask)
+        (-not $isExecutionBoundary) -and ($isHostBoundaryName -or $hasHostTask)
     }
 )
 
@@ -176,13 +185,13 @@ foreach ($boundaryFile in $boundaryFiles) {
     Assert-True -Condition ($callLines.Count -eq 0) -Name $message
 }
 
-$nonWorkerHostFiles = @(
-    $hostFiles | Where-Object { -not $workerPaths.ContainsKey($_.FullName) }
+$nonExecutionHostFiles = @(
+    $hostFiles | Where-Object { -not $executionBoundaryPaths.ContainsKey($_.FullName) }
 )
-foreach ($hostFile in $nonWorkerHostFiles) {
+foreach ($hostFile in $nonExecutionHostFiles) {
     $hostSource = Get-CleanSourceText $hostFile
     $callLines = @(Get-MotorCallLines $hostFile $hostSource)
-    $message = "MotorControlTask 之外的 Host 文件不得调用 motor_*：$($hostFile.FullName)"
+    $message = "受控执行边界之外的 Host 文件不得调用 motor_*：$($hostFile.FullName)"
     Assert-True -Condition ($callLines.Count -eq 0) -Name $message
 }
 

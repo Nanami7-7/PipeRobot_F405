@@ -49,6 +49,7 @@
 /* USER CODE BEGIN Variables */
 static struct host_runtime s_host_runtime;
 osThreadId_t hostTaskHandle;
+osThreadId_t motorControlTaskHandle;
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -64,6 +65,12 @@ static const osThreadAttr_t hostTask_attributes = {
   .priority = (osPriority_t) osPriorityAboveNormal,
 };
 
+static const osThreadAttr_t motorControlTask_attributes = {
+  .name = "motorControlTask",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityNormal,
+};
+
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
 
@@ -71,6 +78,7 @@ static const osThreadAttr_t hostTask_attributes = {
 
 void StartDefaultTask(void *argument);
 void StartHostTask(void *argument);
+void StartMotorControlTask(void *argument);
 
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
@@ -110,8 +118,8 @@ void MX_FREERTOS_Init(void) {
     };
 
     /* USART1 主机链路在调度器启动前完成绑定并启动 DMA+IDLE 接收。 */
-    if (host_runtime_init(&s_host_runtime, &huart1, host_axes, HAL_GetTick()) !=
-        HOST_RUNTIME_OK) {
+    if (host_runtime_init_async(&s_host_runtime, &huart1, host_axes,
+                                HAL_GetTick()) != HOST_RUNTIME_OK) {
       Error_Handler();
     }
   }
@@ -137,10 +145,21 @@ void MX_FREERTOS_Init(void) {
   /* creation of defaultTask */
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
+  /* creation of motorControlTask */
+  motorControlTaskHandle = osThreadNew(StartMotorControlTask, NULL,
+                                       &motorControlTask_attributes);
+  if (motorControlTaskHandle == NULL) {
+    /* 调度器尚未启动，当前任务尚未运行，可以安全释放主机运行时。 */
+    (void)host_runtime_deinit(&s_host_runtime);
+    Error_Handler();
+  }
+
   /* creation of hostMotorTask */
   hostTaskHandle = osThreadNew(StartHostTask, NULL, &hostTask_attributes);
   if (hostTaskHandle == NULL) {
-    /* 调度器尚未启动，当前任务尚未运行，可以安全释放主机运行时。 */
+    /* HostTask 创建失败时先撤销 MotorControlTask，再释放其队列和 Worker。 */
+    (void)osThreadTerminate(motorControlTaskHandle);
+    motorControlTaskHandle = NULL;
     (void)host_runtime_deinit(&s_host_runtime);
     Error_Handler();
   }
@@ -171,6 +190,17 @@ void StartDefaultTask(void *argument)
     osDelay(1);
   }
   /* USER CODE END StartDefaultTask */
+}
+
+void StartMotorControlTask(void *argument)
+{
+  (void)argument;
+
+  for (;;) {
+    /* 真正的电机调用只在此任务上下文执行；空闲/忙是正常瞬态。 */
+    (void)host_runtime_motor_control_step(&s_host_runtime);
+    osDelay(1);
+  }
 }
 
 void StartHostTask(void *argument)

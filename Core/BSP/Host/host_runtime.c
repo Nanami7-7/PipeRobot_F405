@@ -21,7 +21,8 @@ static bool runtime_has_components(const struct host_runtime *runtime)
     return runtime != NULL &&
            (runtime->worker_ready != 0U || runtime->executor_ready != 0U ||
             runtime->executor_bound != 0U || runtime->sync_port_ready != 0U ||
-            runtime->transport_ready != 0U || runtime->initialized != 0U);
+            runtime->async_port_ready != 0U || runtime->transport_ready != 0U ||
+            runtime->initialized != 0U);
 }
 
 /* 依赖逆序清理；失败时保留状态，让调用方停止任务后可重试 deinit。 */
@@ -46,6 +47,15 @@ static int release_components(struct host_runtime *runtime)
             return ret;
         }
         runtime->sync_port_ready = 0U;
+    }
+
+    if (runtime->async_port_ready != 0U) {
+        ret = host_motor_async_port_deinit(&runtime->motor_async_port);
+        if (ret != HOST_MOTOR_PORT_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->async_port_ready = 0U;
     }
 
     if (runtime->executor_bound != 0U) {
@@ -93,6 +103,35 @@ static int rollback_init(struct host_runtime *runtime, int init_error)
     return init_error;
 }
 
+static int init_service_and_transport(
+    struct host_runtime *runtime,
+    UART_HandleTypeDef *uart,
+    struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT],
+    struct host_motor_job_port *job_port,
+    uint32_t now_ms)
+{
+    int ret;
+
+    ret = host_service_init(&runtime->service, axes, job_port, now_ms);
+    if (ret != HOST_SERVICE_OK) {
+        return ret;
+    }
+
+    ret = host_transport_stm32_init(
+        &runtime->transport_stm32, uart, &runtime->service.transport);
+    if (ret != HOST_TRANSPORT_STM32_OK) {
+        return ret;
+    }
+    runtime->transport_ready = 1U;
+
+    ret = host_transport_stm32_start_rx(&runtime->transport_stm32);
+    if (ret != HOST_TRANSPORT_STM32_OK) {
+        return ret;
+    }
+
+    return HOST_RUNTIME_OK;
+}
+
 int host_runtime_init(
     struct host_runtime *runtime,
     UART_HandleTypeDef *uart,
@@ -138,21 +177,44 @@ int host_runtime_init(
     }
     runtime->sync_port_ready = 1U;
 
-    ret = host_service_init(&runtime->service, axes,
-                            &runtime->motor_job_port, now_ms);
-    if (ret != HOST_SERVICE_OK) {
+    ret = init_service_and_transport(runtime, uart, axes,
+                                     &runtime->motor_job_port, now_ms);
+    if (ret != HOST_RUNTIME_OK) {
         return rollback_init(runtime, ret);
     }
 
-    ret = host_transport_stm32_init(
-        &runtime->transport_stm32, uart, &runtime->service.transport);
-    if (ret != HOST_TRANSPORT_STM32_OK) {
+    runtime->last_error = HOST_RUNTIME_OK;
+    runtime->initialized = 1U;
+    return HOST_RUNTIME_OK;
+}
+
+int host_runtime_init_async(
+    struct host_runtime *runtime,
+    UART_HandleTypeDef *uart,
+    struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT],
+    uint32_t now_ms)
+{
+    int ret;
+
+    if (runtime == NULL || uart == NULL || axes == NULL) {
+        return HOST_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (runtime_has_components(runtime)) {
+        return HOST_RUNTIME_ERR_ALREADY_INITIALIZED;
+    }
+
+    /* 运行时对象必须由静态存储或调用者先以 {0} 初始化。 */
+    memset(runtime, 0, sizeof(*runtime));
+
+    ret = host_motor_async_port_init(&runtime->motor_async_port, axes);
+    if (ret != HOST_MOTOR_PORT_OK) {
         return rollback_init(runtime, ret);
     }
-    runtime->transport_ready = 1U;
+    runtime->async_port_ready = 1U;
 
-    ret = host_transport_stm32_start_rx(&runtime->transport_stm32);
-    if (ret != HOST_TRANSPORT_STM32_OK) {
+    ret = init_service_and_transport(runtime, uart, axes,
+                                     &runtime->motor_async_port.port, now_ms);
+    if (ret != HOST_RUNTIME_OK) {
         return rollback_init(runtime, ret);
     }
 
@@ -219,6 +281,35 @@ int host_runtime_poll(struct host_runtime *runtime, uint32_t now_ms)
     }
 
     return first_error;
+}
+
+int host_runtime_motor_control_step(struct host_runtime *runtime)
+{
+    int ret;
+
+    if (runtime == NULL) {
+        return HOST_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (runtime->initialized == 0U) {
+        return HOST_RUNTIME_ERR_NOT_INITIALIZED;
+    }
+    if (runtime->async_port_ready == 0U) {
+        return HOST_RUNTIME_ERR_NOT_SUPPORTED;
+    }
+
+    ret = host_motor_async_port_process_one(&runtime->motor_async_port);
+    if (ret == HOST_MOTOR_PORT_OK) {
+        return HOST_RUNTIME_OK;
+    }
+    if (ret == HOST_MOTOR_PORT_ERR_EMPTY) {
+        return HOST_RUNTIME_MOTOR_IDLE;
+    }
+    if (ret == HOST_MOTOR_PORT_ERR_BUSY) {
+        return HOST_RUNTIME_MOTOR_BUSY;
+    }
+
+    remember_error(runtime, ret);
+    return ret;
 }
 
 int host_runtime_last_error(const struct host_runtime *runtime)
