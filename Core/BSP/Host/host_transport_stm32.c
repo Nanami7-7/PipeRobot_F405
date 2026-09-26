@@ -203,6 +203,8 @@ void host_transport_stm32_on_rx_event(
             chunk = &adapter->rx_chunks[head];
             memcpy(chunk->data, adapter->rx_dma_buffer, size);
             chunk->length = size;
+            chunk->received_at_ms = HAL_GetTick();
+            chunk->timestamp_valid = 1U;
             __DMB();
             adapter->rx_head = next;
         }
@@ -259,9 +261,14 @@ int host_transport_stm32_process_rx(struct host_transport_stm32 *adapter)
         }
 
         chunk = &adapter->rx_chunks[tail];
-        ret = host_transport_feed_rx(adapter->transport,
-                                     chunk->data,
-                                     chunk->length);
+        ret = chunk->timestamp_valid != 0U
+                  ? host_transport_feed_rx_at(adapter->transport,
+                                              chunk->data,
+                                              chunk->length,
+                                              chunk->received_at_ms)
+                  : host_transport_feed_rx(adapter->transport,
+                                           chunk->data,
+                                           chunk->length);
         if (ret != HOST_TRANSPORT_OK && first_error == HOST_TRANSPORT_STM32_OK) {
             first_error = ret;
         }

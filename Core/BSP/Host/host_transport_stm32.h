@@ -41,6 +41,8 @@ enum host_transport_stm32_error {
 
 struct host_transport_stm32_rx_chunk {
     uint16_t length;
+    uint32_t received_at_ms;
+    uint8_t timestamp_valid;
     uint8_t data[HOST_TRANSPORT_STM32_RX_DMA_CAPACITY];
 };
 

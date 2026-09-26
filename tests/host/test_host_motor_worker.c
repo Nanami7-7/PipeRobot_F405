@@ -261,6 +261,15 @@ static int test_cancel_by_axis_and_motion_only(void)
     size_t cancelled_count = 99U;
 
     CHECK(fixture_init(&fixture) == 0);
+    axis_one_move.response_required = true;
+    axis_one_move.source = HOST_MOTOR_JOB_SOURCE_COMMAND;
+    axis_one_move.response_kind = HOST_MOTOR_JOB_RESPONSE_COMMAND;
+    axis_two_move.response_required = true;
+    axis_two_move.source = HOST_MOTOR_JOB_SOURCE_STATUS;
+    axis_two_move.response_kind = HOST_MOTOR_JOB_RESPONSE_STATUS;
+    axis_three_move.response_required = false;
+    axis_three_move.source = HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY;
+    axis_three_move.response_kind = HOST_MOTOR_JOB_RESPONSE_NONE;
     CHECK(host_motor_worker_submit(&fixture.worker, &axis_one_move) ==
           HOST_MOTOR_WORKER_OK);
     CHECK(host_motor_worker_submit(&fixture.worker, &axis_two_enable) ==
@@ -279,12 +288,38 @@ static int test_cancel_by_axis_and_motion_only(void)
           HOST_MOTOR_WORKER_OK);
     CHECK(completion.cancelled);
     CHECK(completion.sequence == 102U);
+    CHECK(completion.response_required);
+    CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_STATUS);
+    CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_STATUS);
     CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
           HOST_MOTOR_WORKER_ERR_EMPTY);
     CHECK(host_motor_worker_cancel_pending(
               &fixture.worker, HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED,
               &cancelled_count) == HOST_MOTOR_WORKER_OK);
     CHECK(cancelled_count == 3U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled);
+    CHECK(completion.sequence == 100U);
+    CHECK(completion.response_required);
+    CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_COMMAND);
+    CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_COMMAND);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled);
+    CHECK(completion.sequence == 101U);
+    CHECK(completion.response_required);
+    CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_COMMAND);
+    CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_COMMAND);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled);
+    CHECK(completion.sequence == 103U);
+    CHECK(!completion.response_required);
+    CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY);
+    CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_NONE);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_ERR_EMPTY);
     CHECK(fixture_deinit(&fixture) == 0);
     return 0;
 }

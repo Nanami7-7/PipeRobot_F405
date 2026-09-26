@@ -119,6 +119,15 @@ bool host_watchdog_is_latched(const struct host_watchdog *watchdog)
            watchdog->state == HOST_WATCHDOG_STATE_WATCHDOG_LATCHED;
 }
 
+bool host_watchdog_lease_active_at(const struct host_watchdog *watchdog,
+                                   uint32_t timestamp_ms)
+{
+    return watchdog != NULL && watchdog->initialized &&
+           watchdog->state == HOST_WATCHDOG_STATE_HEARTBEAT_ACTIVE &&
+           (uint32_t)(timestamp_ms - watchdog->last_heartbeat_ms) <
+               watchdog->timeout_ms;
+}
+
 enum host_watchdog_state host_watchdog_get_state(
     const struct host_watchdog *watchdog)
 {

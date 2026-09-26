@@ -39,6 +39,27 @@ enum host_motor_job_operation {
 };
 
 /*
+ * Job 来源用于区分普通协议命令、内部状态采样和内部安全动作。
+ * 它不描述具体设备寄存器，也不改变 operation 的业务语义。
+ */
+enum host_motor_job_source {
+    HOST_MOTOR_JOB_SOURCE_COMMAND = 0,
+    HOST_MOTOR_JOB_SOURCE_STATUS,
+    HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY
+};
+
+/*
+ * 标记结果来源及其预期协议出口：普通命令响应、状态上报，或不产生帧。
+ * response_required 是当前协议响应的总开关；为 false 时 response_kind
+ * 应为 NONE，但 Completion 仍可被消费并用于内部诊断。具体帧编码由上层负责。
+ */
+enum host_motor_job_response_kind {
+    HOST_MOTOR_JOB_RESPONSE_NONE = 0,
+    HOST_MOTOR_JOB_RESPONSE_COMMAND,
+    HOST_MOTOR_JOB_RESPONSE_STATUS
+};
+
+/*
  * Job 调度属性。它们只描述调度语义，不描述任何设备寄存器。
  *
  * REQUIRES_MOTOR 表示该操作必须由 MotorControlTask 调用 motor_*()；
@@ -71,6 +92,12 @@ union host_motor_job_argument {
 
 struct host_motor_job {
     bool valid;
+
+    /* 普通 Job 默认需要协议响应；内部安全 Job 可显式关闭。 */
+    bool response_required;
+    enum host_motor_job_source source;
+    enum host_motor_job_response_kind response_kind;
+
     enum host_motor_job_operation operation;
     uint16_t sequence;
     uint8_t command;
@@ -88,7 +115,12 @@ struct host_motor_device_info {
 struct host_motor_completion {
     /* 仅表示一个 valid Job 已执行并产生了可消费的结果。 */
     bool valid;
+
+    /* execute 从 Job 复制的响应策略；无响应结果仍可被消费和诊断。 */
     bool response_required;
+    enum host_motor_job_source source;
+    enum host_motor_job_response_kind response_kind;
+
     enum host_motor_job_operation operation;
     uint16_t sequence;
     uint8_t command;

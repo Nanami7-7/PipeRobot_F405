@@ -63,6 +63,9 @@ int host_watchdog_clear(struct host_watchdog *watchdog, uint32_t now_ms);
 /* ready 表示当前处于 HEARTBEAT_ACTIVE，latched 表示当前处于锁存状态。 */
 bool host_watchdog_is_ready(const struct host_watchdog *watchdog);
 bool host_watchdog_is_latched(const struct host_watchdog *watchdog);
+/* 判断指定接收时刻是否仍处于有效 ACTIVE 租约内，不修改状态。 */
+bool host_watchdog_lease_active_at(const struct host_watchdog *watchdog,
+                                   uint32_t timestamp_ms);
 enum host_watchdog_state host_watchdog_get_state(
     const struct host_watchdog *watchdog);
 

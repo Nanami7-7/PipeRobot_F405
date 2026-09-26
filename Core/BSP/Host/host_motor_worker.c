@@ -133,7 +133,9 @@ static void begin_cancelled_completion(
 {
     host_motor_completion_init(completion);
     completion->valid = true;
-    completion->response_required = true;
+    completion->response_required = job->response_required;
+    completion->source = job->source;
+    completion->response_kind = job->response_kind;
     completion->operation = job->operation;
     completion->sequence = job->sequence;
     completion->command = job->command;

@@ -4,6 +4,10 @@
 
 #include "host_protocol.h"
 #include "host_service.h"
+#include "host_status_reporter.h"
+#include "host_motor_executor.h"
+#include "host_motor_port.h"
+#include "host_motor_worker.h"
 #include "test_support.h"
 
 #define CHECK(expr) do { \
@@ -108,6 +112,127 @@ static int fake_motor_cleanup(struct fake_motor *motor)
     return MOTOR_OK;
 }
 
+struct host_service_test_fixture {
+    struct host_motor_worker worker;
+    struct host_motor_executor executor;
+    struct host_motor_sync_port sync_port;
+    struct host_motor_job_port job_port;
+};
+
+static int host_service_test_fixture_deinit(
+    struct host_service_test_fixture *fixture)
+{
+    if (fixture == NULL) {
+        return -1;
+    }
+    if (host_motor_sync_port_deinit(&fixture->sync_port,
+                                    &fixture->job_port) != HOST_MOTOR_PORT_OK) {
+        return -1;
+    }
+    if (host_motor_executor_unbind(&fixture->executor) !=
+        HOST_MOTOR_EXECUTOR_OK) {
+        return -1;
+    }
+    if (host_motor_executor_deinit(&fixture->executor) !=
+        HOST_MOTOR_EXECUTOR_OK) {
+        return -1;
+    }
+    if (host_motor_worker_deinit(&fixture->worker) != HOST_MOTOR_WORKER_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static int failing_port_submit(void *context,
+                               const struct host_motor_job *job)
+{
+    (void)context;
+    (void)job;
+    return HOST_MOTOR_PORT_ERR_BUSY;
+}
+
+static int failing_port_submit_safety(void *context,
+                                      const struct host_motor_job *job)
+{
+    (void)context;
+    (void)job;
+    return HOST_MOTOR_PORT_ERR_BUSY;
+}
+
+static int failing_port_pop_completion(
+    void *context,
+    struct host_motor_completion *completion)
+{
+    (void)context;
+    (void)completion;
+    return HOST_MOTOR_PORT_ERR_EMPTY;
+}
+
+static int failing_port_cancel_pending(
+    void *context,
+    enum host_motor_job_cancel_reason reason,
+    const struct host_motor_worker_cancel_filter *filter,
+    size_t *cancelled_count)
+{
+    (void)context;
+    (void)reason;
+    (void)filter;
+    if (cancelled_count != NULL) {
+        *cancelled_count = 0U;
+    }
+    return HOST_MOTOR_PORT_ERR_NOT_SUPPORTED;
+}
+
+static const struct host_motor_job_port_ops failing_port_ops = {
+    .submit = failing_port_submit,
+    .submit_safety = failing_port_submit_safety,
+    .pop_completion = failing_port_pop_completion,
+    .cancel_pending = failing_port_cancel_pending,
+};
+static int host_service_test_fixture_init(
+    struct host_service_test_fixture *fixture,
+    struct host_service *service,
+    struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT],
+    uint32_t now_ms)
+{
+    int ret;
+
+    if (fixture == NULL || service == NULL || axes == NULL) {
+        return HOST_SERVICE_ERR_INVALID_ARGUMENT;
+    }
+
+    memset(fixture, 0, sizeof(*fixture));
+    ret = host_motor_worker_init(&fixture->worker, axes);
+    if (ret != HOST_MOTOR_WORKER_OK) {
+        return ret;
+    }
+    ret = host_motor_executor_init(&fixture->executor);
+    if (ret != HOST_MOTOR_EXECUTOR_OK) {
+        (void)host_motor_worker_deinit(&fixture->worker);
+        return ret;
+    }
+    ret = host_motor_executor_bind(&fixture->executor, &fixture->worker);
+    if (ret != HOST_MOTOR_EXECUTOR_OK) {
+        (void)host_motor_executor_deinit(&fixture->executor);
+        (void)host_motor_worker_deinit(&fixture->worker);
+        return ret;
+    }
+    ret = host_motor_sync_port_init(&fixture->sync_port, &fixture->job_port,
+                                    &fixture->executor);
+    if (ret != HOST_MOTOR_PORT_OK) {
+        (void)host_motor_executor_unbind(&fixture->executor);
+        (void)host_motor_executor_deinit(&fixture->executor);
+        (void)host_motor_worker_deinit(&fixture->worker);
+        return ret;
+    }
+
+    ret = host_service_init(service, axes, &fixture->job_port, now_ms);
+    if (ret != HOST_SERVICE_OK) {
+        (void)host_service_test_fixture_deinit(fixture);
+    }
+    return ret;
+}
+
 static int feed_request_payload(struct host_service *service,
                                uint16_t sequence,
                                uint8_t command,
@@ -142,6 +267,37 @@ static int feed_request_payload(struct host_service *service,
         return ret;
     }
     return host_service_process(service, now_ms);
+}
+
+static int queue_request_payload_at(struct host_service *service,
+                                     uint16_t sequence,
+                                     uint8_t command,
+                                     uint8_t axis,
+                                     const uint8_t *payload,
+                                     uint16_t payload_length,
+                                     uint32_t received_at_ms)
+{
+    struct host_protocol_frame request;
+    uint8_t encoded[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t length = 0U;
+    int ret;
+
+    if (payload_length > HOST_PROTOCOL_MAX_PAYLOAD ||
+        (payload == NULL && payload_length != 0U)) {
+        return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
+    }
+
+    host_protocol_frame_init(&request, HOST_PROTOCOL_TYPE_REQUEST, sequence,
+                             command, axis);
+    request.payload_length = payload_length;
+    if (payload_length != 0U) {
+        memcpy(request.payload, payload, payload_length);
+    }
+    ret = host_protocol_encode(&request, encoded, sizeof(encoded), &length);
+    if (ret != HOST_PROTOCOL_OK) {
+        return ret;
+    }
+    return host_service_feed_rx_at(service, encoded, length, received_at_ms);
 }
 
 static int feed_request(struct host_service *service,
@@ -239,13 +395,14 @@ static int drain_status_frames(struct host_service *service,
 static int test_existing_service_protocol_flow(void)
 {
     struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
     struct host_protocol_frame frame;
     struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
     uint16_t result = UINT16_C(0xFFFF);
     unsigned status_count;
     int ret;
 
-    ret = host_service_init(&service, axes, 0U);
+    ret = host_service_test_fixture_init(&fixture, &service, axes, 0U);
     CHECK(ret == HOST_SERVICE_OK);
 
     /* 合法心跳只刷新租约，不产生 TX 响应。 */
@@ -307,6 +464,7 @@ static int test_existing_service_protocol_flow(void)
     CHECK(read_result(&frame, &result) == HOST_PROTOCOL_OK);
     CHECK(result == HOST_PROTOCOL_RESULT_OK);
     CHECK(!host_watchdog_is_latched(&service.watchdog));
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
     return 0;
 }
 
@@ -314,10 +472,13 @@ static int test_existing_service_protocol_flow(void)
 static int test_service_rejects_invalid_and_uninitialized_axes(void)
 {
     struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
     struct host_protocol_frame frame;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
     uint16_t result;
 
-    CHECK(host_service_init(&service, NULL, 0U) == HOST_SERVICE_OK);
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
     CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
           HOST_SERVICE_OK);
     CHECK(expect_no_tx(&service) == 0);
@@ -337,6 +498,7 @@ static int test_service_rejects_invalid_and_uninitialized_axes(void)
     CHECK(feed_request(&service, 3U, HOST_PROTOCOL_CMD_ENABLE, 4U, 20U) ==
           HOST_PROTOCOL_ERR_INVALID_AXIS);
     CHECK(expect_no_tx(&service) == 0);
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
     return 0;
 }
 
@@ -345,6 +507,7 @@ static int test_watchdog_safety_stop_is_per_axis_and_retriggerable(void)
     struct fake_motor axis1;
     struct fake_motor axis3;
     struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
     struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
     int ret;
 
@@ -356,13 +519,14 @@ static int test_watchdog_safety_stop_is_per_axis_and_retriggerable(void)
     axes[0] = &axis1.base;
     axes[1] = NULL;
     axes[2] = &axis3.base;
-    CHECK(host_service_init(&service, axes, 0U) == HOST_SERVICE_OK);
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
 
     CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
           HOST_SERVICE_OK);
     CHECK(expect_no_tx(&service) == 0);
 
-    /* 超时必须逐轴调用 motor_stop；NULL 轴记录为未初始化，不能短路后续轴。 */
+    /* 超时经安全 Job 逐轴停止；NULL 轴记为未初始化，不能短路后续轴。 */
     ret = host_service_process(&service, 500U);
     CHECK(ret == HOST_SERVICE_OK);
     CHECK(host_watchdog_is_latched(&service.watchdog));
@@ -401,6 +565,7 @@ static int test_watchdog_safety_stop_is_per_axis_and_retriggerable(void)
     CHECK(service.watchdog_stop_results[2] == MOTOR_ERR_IO);
     CHECK(drain_status_frames(&service, 3U) == 0);
 
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
     CHECK(fake_motor_cleanup(&axis3) == MOTOR_OK);
     CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
     return 0;
@@ -410,12 +575,14 @@ static int test_watchdog_stop_does_not_enable_or_resume_motion(void)
 {
     struct fake_motor axis1;
     struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
     struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
 
     fake_freertos_reset();
     CHECK(fake_motor_setup(&axis1, "fake-axis-1") == MOTOR_OK);
     axes[0] = &axis1.base;
-    CHECK(host_service_init(&service, axes, 0U) == HOST_SERVICE_OK);
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
 
     CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
           HOST_SERVICE_OK);
@@ -443,16 +610,131 @@ static int test_watchdog_stop_does_not_enable_or_resume_motion(void)
     CHECK(!axis1.base.motion_requested);
     CHECK(drain_status_frames(&service, 3U) == 0);
 
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
     CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
     return 0;
 }
 
+static int test_timely_queued_heartbeat_does_not_false_latch(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "timestamp-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    /* The Host task runs at 500 ms, but DMA received this heartbeat at 499 ms. */
+    CHECK(queue_request_payload_at(&service, 2U, HOST_PROTOCOL_CMD_HEARTBEAT,
+                                   0U, NULL, 0U, 499U) == HOST_TRANSPORT_OK);
+    CHECK(host_service_process(&service, 500U) == HOST_SERVICE_OK);
+    CHECK(!host_watchdog_is_latched(&service.watchdog));
+    CHECK(!service.watchdog_stop_attempted);
+    CHECK(axis1.stop_calls == 0U);
+    /* The periodic status report is due at 500 ms and is expected here. */
+    CHECK(drain_status_frames(&service, 3U) == 0);
+
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_expired_lease_stops_before_queued_motion(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+    uint8_t payload[8];
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "expired-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(host_protocol_payload_write_i64(payload, sizeof(payload), 0U, 100) ==
+          HOST_PROTOCOL_OK);
+    CHECK(queue_request_payload_at(&service, 2U,
+                                   HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                                   payload, sizeof(payload), 501U) ==
+          HOST_TRANSPORT_OK);
+
+    CHECK(host_service_process(&service, 501U) == HOST_SERVICE_OK);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(service.watchdog_stop_attempted);
+    CHECK(axis1.stop_calls == 1U);
+    CHECK(axis1.move_relative_calls == 0U);
+    CHECK(expect_response(&service, 2U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_WATCHDOG_LATCHED) == 0);
+    CHECK(drain_status_frames(&service, 3U) == 0);
+
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_status_port_error_preserves_watchdog_snapshot(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct host_motor_job_port port = {
+        .ops = &failing_port_ops,
+        .context = NULL,
+    };
+    struct host_protocol_frame frame;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+    uint16_t state_valid;
+    uint16_t state_flags;
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "status-port-error-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(host_service_init(&service, axes, &port, 0U) == HOST_SERVICE_OK);
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    /* 状态读取入队失败时，固定状态帧仍须保留合法的看门狗有效位。 */
+    CHECK(host_service_publish_status(&service, 0U) == HOST_SERVICE_OK);
+    CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
+    CHECK(frame.type == HOST_PROTOCOL_TYPE_STATUS);
+    CHECK(frame.command == HOST_PROTOCOL_CMD_GET_STATUS);
+    CHECK(frame.axis == 1U);
+    CHECK(frame.payload_length == HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE);
+    state_valid = (uint16_t)frame.payload[4] |
+                  ((uint16_t)frame.payload[5] << 8U);
+    state_flags = (uint16_t)frame.payload[6] |
+                  ((uint16_t)frame.payload[7] << 8U);
+    CHECK((state_valid & HOST_STATUS_REPORTER_STATE_WATCHDOG_LATCHED) != 0U);
+    CHECK((state_flags & HOST_STATUS_REPORTER_STATE_WATCHDOG_LATCHED) == 0U);
+    CHECK(drain_status_frames(&service, 2U) == 0);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
 int main(void)
 {
     CHECK(test_existing_service_protocol_flow() == 0);
     CHECK(test_service_rejects_invalid_and_uninitialized_axes() == 0);
     CHECK(test_watchdog_safety_stop_is_per_axis_and_retriggerable() == 0);
     CHECK(test_watchdog_stop_does_not_enable_or_resume_motion() == 0);
+    CHECK(test_timely_queued_heartbeat_does_not_false_latch() == 0);
+    CHECK(test_expired_lease_stops_before_queued_motion() == 0);
+    CHECK(test_status_port_error_preserves_watchdog_snapshot() == 0);
     puts("host_service tests passed");
     return 0;
 }
+

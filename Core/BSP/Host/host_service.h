@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "host_dispatch.h"
+#include "host_motor_port.h"
 #include "host_transport.h"
 
 #ifdef __cplusplus
@@ -20,20 +21,24 @@ extern "C" {
 #define HOST_SERVICE_ERR_INVALID_ARGUMENT (-1)
 #define HOST_SERVICE_ERR_NOT_INITIALIZED (-2)
 #define HOST_SERVICE_ERR_ALREADY_INITIALIZED (-3)
+#define HOST_SERVICE_ERR_PORT (-4)
+#define HOST_SERVICE_ERR_COMPLETION (-5)
 
 /*
  * Host service 是 USART1 协议任务使用的纯业务编排对象：
  *
- *   字节流 -> host_transport -> 本对象 -> host_dispatch -> 电机公共 API
+ *   字节流 -> host_transport -> 本对象 -> host_dispatch -> Job Port
  *
- * 本对象不拥有 axes 中的电机对象，也不访问 UART、DMA 或 FreeRTOS。
+ * 本对象不拥有 Job Port 或电机对象，也不访问 UART、DMA 或 FreeRTOS。
  * 初始化对象必须是静态存储对象，或由调用者先以 {0} 清零；活动对象不得
- * 通过再次 init 覆盖。所有函数都应在同一个任务上下文中调用，ISR 只能把
- * 收到的字节交接给 host_service_feed_rx() 的上层任务。
+ * 通过再次 init 覆盖。当前迁移阶段要求注入的端口在 submit 后立即可取到
+ * 对应 Completion；真正异步端口和跨任务队列将在后续阶段接入。所有函数
+ * 都应在同一个任务上下文中调用，ISR 只能把收到的字节交接给
+ * host_service_feed_rx() 或 host_service_feed_rx_at() 的上层任务。
  */
 struct host_service {
     bool initialized;
-    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
+    struct host_motor_job_port *job_port;
     struct host_watchdog watchdog;
     struct host_dispatch dispatch;
     struct host_transport transport;
@@ -52,6 +57,7 @@ struct host_service {
 int host_service_init(
     struct host_service *service,
     struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT],
+    struct host_motor_job_port *job_port,
     uint32_t now_ms);
 
 /* 将 USART1 任务收到的任意字节流交给固定容量传输层。 */
@@ -59,6 +65,13 @@ int host_service_feed_rx(
     struct host_service *service,
     const uint8_t *data,
     size_t length);
+
+/* 带接收时刻的接口；运行时应由 USART1 DMA/IDLE 接收适配层使用。 */
+int host_service_feed_rx_at(
+    struct host_service *service,
+    const uint8_t *data,
+    size_t length,
+    uint32_t received_at_ms);
 
 /*
  * 在任务上下文中处理所有已经完成的请求，并在到期时生成三轴状态上报。

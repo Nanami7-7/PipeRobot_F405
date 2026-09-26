@@ -23,14 +23,24 @@ static int tx_priority_is_high(enum host_transport_tx_priority priority)
            priority == HOST_TRANSPORT_TX_PRIORITY_SAFETY;
 }
 
+struct rx_feed_context {
+    struct host_transport *transport;
+    uint32_t received_at_ms;
+    uint8_t timestamp_valid;
+};
+
 static int rx_frame_callback(const struct host_protocol_frame *frame,
                              void *context)
 {
-    struct host_transport *transport = (struct host_transport *)context;
+    struct rx_feed_context *feed = (struct rx_feed_context *)context;
+    struct host_transport *transport;
+    struct host_transport_rx_event *event;
 
-    if (frame == NULL || !transport_is_ready(transport)) {
+    if (frame == NULL || feed == NULL ||
+        !transport_is_ready(feed->transport)) {
         return 0;
     }
+    transport = feed->transport;
 
     if (transport->rx_count >= HOST_TRANSPORT_RX_FRAME_CAPACITY) {
         /* 保留队列中较早的事件，丢弃新到达的事件，避免覆盖未消费数据。 */
@@ -38,7 +48,10 @@ static int rx_frame_callback(const struct host_protocol_frame *frame,
         return 0;
     }
 
-    transport->rx_frames[transport->rx_tail] = *frame;
+    event = &transport->rx_events[transport->rx_tail];
+    event->frame = *frame;
+    event->received_at_ms = feed->received_at_ms;
+    event->timestamp_valid = feed->timestamp_valid;
     transport->rx_tail = ring_next(transport->rx_tail,
                                    HOST_TRANSPORT_RX_FRAME_CAPACITY);
     ++transport->rx_count;
@@ -88,12 +101,15 @@ int host_transport_init(struct host_transport *transport)
     return HOST_TRANSPORT_OK;
 }
 
-int host_transport_feed_rx(struct host_transport *transport,
-                           const uint8_t *data,
-                           size_t length)
+static int feed_rx(struct host_transport *transport,
+                   const uint8_t *data,
+                   size_t length,
+                   uint32_t received_at_ms,
+                   uint8_t timestamp_valid)
 {
     size_t dropped_before;
     int parser_result;
+    struct rx_feed_context feed;
 
     if (transport == NULL || (data == NULL && length != 0U)) {
         return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
@@ -102,12 +118,15 @@ int host_transport_feed_rx(struct host_transport *transport,
         return HOST_TRANSPORT_ERR_NOT_INITIALIZED;
     }
 
+    feed.transport = transport;
+    feed.received_at_ms = received_at_ms;
+    feed.timestamp_valid = timestamp_valid;
     dropped_before = transport->rx_dropped_frames;
     parser_result = host_protocol_parser_feed(&transport->rx_parser,
                                               data,
                                               length,
                                               rx_frame_callback,
-                                              transport);
+                                              &feed);
     if (parser_result != HOST_PROTOCOL_OK) {
         transport->last_rx_protocol_error = parser_result;
         return HOST_TRANSPORT_ERR_PROTOCOL;
@@ -120,10 +139,47 @@ int host_transport_feed_rx(struct host_transport *transport,
     return HOST_TRANSPORT_OK;
 }
 
-int host_transport_pop_rx_frame(struct host_transport *transport,
-                                struct host_protocol_frame *frame)
+int host_transport_feed_rx(struct host_transport *transport,
+                           const uint8_t *data,
+                           size_t length)
 {
-    if (transport == NULL || frame == NULL) {
+    return feed_rx(transport, data, length, 0U, 0U);
+}
+
+int host_transport_feed_rx_at(struct host_transport *transport,
+                              const uint8_t *data,
+                              size_t length,
+                              uint32_t received_at_ms)
+{
+    return feed_rx(transport, data, length, received_at_ms, 1U);
+}
+
+int host_transport_peek_rx_event(
+    const struct host_transport *transport,
+    size_t offset,
+    struct host_transport_rx_event *event)
+{
+    size_t index;
+
+    if (transport == NULL || event == NULL) {
+        return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
+    }
+    if (!transport_is_ready(transport)) {
+        return HOST_TRANSPORT_ERR_NOT_INITIALIZED;
+    }
+    if (offset >= transport->rx_count) {
+        return HOST_TRANSPORT_ERR_RX_EMPTY;
+    }
+
+    index = (transport->rx_head + offset) % HOST_TRANSPORT_RX_FRAME_CAPACITY;
+    *event = transport->rx_events[index];
+    return HOST_TRANSPORT_OK;
+}
+
+int host_transport_pop_rx_event(struct host_transport *transport,
+                                struct host_transport_rx_event *event)
+{
+    if (transport == NULL || event == NULL) {
         return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
     }
     if (!transport_is_ready(transport)) {
@@ -133,11 +189,27 @@ int host_transport_pop_rx_frame(struct host_transport *transport,
         return HOST_TRANSPORT_ERR_RX_EMPTY;
     }
 
-    *frame = transport->rx_frames[transport->rx_head];
+    *event = transport->rx_events[transport->rx_head];
     transport->rx_head = ring_next(transport->rx_head,
                                    HOST_TRANSPORT_RX_FRAME_CAPACITY);
     --transport->rx_count;
     return HOST_TRANSPORT_OK;
+}
+
+int host_transport_pop_rx_frame(struct host_transport *transport,
+                                struct host_protocol_frame *frame)
+{
+    struct host_transport_rx_event event;
+    int ret;
+
+    if (frame == NULL) {
+        return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
+    }
+    ret = host_transport_pop_rx_event(transport, &event);
+    if (ret == HOST_TRANSPORT_OK) {
+        *frame = event.frame;
+    }
+    return ret;
 }
 
 int host_transport_enqueue_tx_frame(

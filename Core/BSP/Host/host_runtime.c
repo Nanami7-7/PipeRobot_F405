@@ -4,6 +4,7 @@
  */
 #include "host_runtime.h"
 
+#include <stdbool.h>
 #include <string.h>
 
 static void remember_error(struct host_runtime *runtime, int error)
@@ -13,6 +14,83 @@ static void remember_error(struct host_runtime *runtime, int error)
         error != HOST_TRANSPORT_STM32_ERR_TX_BUSY) {
         runtime->last_error = error;
     }
+}
+
+static bool runtime_has_components(const struct host_runtime *runtime)
+{
+    return runtime != NULL &&
+           (runtime->worker_ready != 0U || runtime->executor_ready != 0U ||
+            runtime->executor_bound != 0U || runtime->sync_port_ready != 0U ||
+            runtime->transport_ready != 0U || runtime->initialized != 0U);
+}
+
+/* 依赖逆序清理；失败时保留状态，让调用方停止任务后可重试 deinit。 */
+static int release_components(struct host_runtime *runtime)
+{
+    int ret;
+
+    if (runtime->transport_ready != 0U) {
+        ret = host_transport_stm32_deinit(&runtime->transport_stm32);
+        if (ret != HOST_TRANSPORT_STM32_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->transport_ready = 0U;
+    }
+
+    if (runtime->sync_port_ready != 0U) {
+        ret = host_motor_sync_port_deinit(&runtime->motor_sync_port,
+                                            &runtime->motor_job_port);
+        if (ret != HOST_MOTOR_PORT_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->sync_port_ready = 0U;
+    }
+
+    if (runtime->executor_bound != 0U) {
+        ret = host_motor_executor_unbind(&runtime->motor_executor);
+        if (ret != HOST_MOTOR_EXECUTOR_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->executor_bound = 0U;
+    }
+
+    if (runtime->executor_ready != 0U) {
+        ret = host_motor_executor_deinit(&runtime->motor_executor);
+        if (ret != HOST_MOTOR_EXECUTOR_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->executor_ready = 0U;
+    }
+
+    if (runtime->worker_ready != 0U) {
+        ret = host_motor_worker_deinit(&runtime->motor_worker);
+        if (ret != HOST_MOTOR_WORKER_OK) {
+            remember_error(runtime, ret);
+            return ret;
+        }
+        runtime->worker_ready = 0U;
+    }
+
+    return HOST_RUNTIME_OK;
+}
+
+static int rollback_init(struct host_runtime *runtime, int init_error)
+{
+    int cleanup_error = release_components(runtime);
+
+    if (cleanup_error == HOST_RUNTIME_OK) {
+        memset(runtime, 0, sizeof(*runtime));
+        return init_error;
+    }
+
+    /* 保存首个初始化失败原因；组件状态仍保留，允许显式 deinit 重试。 */
+    runtime->initialized = 0U;
+    runtime->last_error = init_error;
+    return init_error;
 }
 
 int host_runtime_init(
@@ -26,30 +104,56 @@ int host_runtime_init(
     if (runtime == NULL || uart == NULL || axes == NULL) {
         return HOST_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (runtime->initialized != 0U) {
+    if (runtime_has_components(runtime)) {
         return HOST_RUNTIME_ERR_ALREADY_INITIALIZED;
     }
 
     /* 运行时对象必须由静态存储或调用者先以 {0} 初始化。 */
     memset(runtime, 0, sizeof(*runtime));
 
-    ret = host_service_init(&runtime->service, axes, now_ms);
+    ret = host_motor_worker_init(&runtime->motor_worker, axes);
+    if (ret != HOST_MOTOR_WORKER_OK) {
+        return rollback_init(runtime, ret);
+    }
+    runtime->worker_ready = 1U;
+
+    ret = host_motor_executor_init(&runtime->motor_executor);
+    if (ret != HOST_MOTOR_EXECUTOR_OK) {
+        return rollback_init(runtime, ret);
+    }
+    runtime->executor_ready = 1U;
+
+    ret = host_motor_executor_bind(&runtime->motor_executor,
+                                   &runtime->motor_worker);
+    if (ret != HOST_MOTOR_EXECUTOR_OK) {
+        return rollback_init(runtime, ret);
+    }
+    runtime->executor_bound = 1U;
+
+    ret = host_motor_sync_port_init(&runtime->motor_sync_port,
+                                    &runtime->motor_job_port,
+                                    &runtime->motor_executor);
+    if (ret != HOST_MOTOR_PORT_OK) {
+        return rollback_init(runtime, ret);
+    }
+    runtime->sync_port_ready = 1U;
+
+    ret = host_service_init(&runtime->service, axes,
+                            &runtime->motor_job_port, now_ms);
     if (ret != HOST_SERVICE_OK) {
-        return ret;
+        return rollback_init(runtime, ret);
     }
 
     ret = host_transport_stm32_init(
         &runtime->transport_stm32, uart, &runtime->service.transport);
     if (ret != HOST_TRANSPORT_STM32_OK) {
-        memset(runtime, 0, sizeof(*runtime));
-        return ret;
+        return rollback_init(runtime, ret);
     }
+    runtime->transport_ready = 1U;
 
     ret = host_transport_stm32_start_rx(&runtime->transport_stm32);
     if (ret != HOST_TRANSPORT_STM32_OK) {
-        (void)host_transport_stm32_deinit(&runtime->transport_stm32);
-        memset(runtime, 0, sizeof(*runtime));
-        return ret;
+        return rollback_init(runtime, ret);
     }
 
     runtime->last_error = HOST_RUNTIME_OK;
@@ -64,13 +168,14 @@ int host_runtime_deinit(struct host_runtime *runtime)
     if (runtime == NULL) {
         return HOST_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    if (runtime->initialized == 0U) {
+    if (!runtime_has_components(runtime)) {
         return HOST_RUNTIME_ERR_NOT_INITIALIZED;
     }
 
-    ret = host_transport_stm32_deinit(&runtime->transport_stm32);
-    if (ret != HOST_TRANSPORT_STM32_OK) {
-        remember_error(runtime, ret);
+    /* 从释放第一个组件前起，运行时就不再接受 poll；若清理失败，调用方仍可重试 deinit。 */
+    runtime->initialized = 0U;
+    ret = release_components(runtime);
+    if (ret != HOST_RUNTIME_OK) {
         return ret;
     }
 
@@ -118,7 +223,10 @@ int host_runtime_poll(struct host_runtime *runtime, uint32_t now_ms)
 
 int host_runtime_last_error(const struct host_runtime *runtime)
 {
-    if (runtime == NULL || runtime->initialized == 0U) {
+    if (runtime == NULL) {
+        return HOST_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (!runtime_has_components(runtime)) {
         return HOST_RUNTIME_ERR_NOT_INITIALIZED;
     }
     return runtime->last_error;

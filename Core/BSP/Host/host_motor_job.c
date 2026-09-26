@@ -210,6 +210,10 @@ void host_motor_job_init(struct host_motor_job *job)
 {
     if (job != NULL) {
         memset(job, 0, sizeof(*job));
+        /* 普通协议 Job 的兼容默认值：需要命令响应。 */
+        job->response_required = true;
+        job->source = HOST_MOTOR_JOB_SOURCE_COMMAND;
+        job->response_kind = HOST_MOTOR_JOB_RESPONSE_COMMAND;
     }
 }
 
@@ -223,6 +227,8 @@ void host_motor_completion_init(struct host_motor_completion *completion)
 
     memset(completion, 0, sizeof(*completion));
     completion->response_required = true;
+    completion->source = HOST_MOTOR_JOB_SOURCE_COMMAND;
+    completion->response_kind = HOST_MOTOR_JOB_RESPONSE_COMMAND;
     completion->motor_result = MOTOR_ERR_NOT_INITIALIZED;
     for (axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
         completion->stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
@@ -446,6 +452,9 @@ int host_motor_job_execute(
     }
 
     completion->valid = true;
+    completion->response_required = job->response_required;
+    completion->source = job->source;
+    completion->response_kind = job->response_kind;
     completion->operation = job->operation;
     completion->sequence = job->sequence;
     completion->command = job->command;

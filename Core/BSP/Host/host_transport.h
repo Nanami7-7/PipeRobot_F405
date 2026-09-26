@@ -63,6 +63,12 @@ enum host_transport_error {
     HOST_TRANSPORT_ERR_PROTOCOL = -10
 };
 
+struct host_transport_rx_event {
+    struct host_protocol_frame frame;
+    uint32_t received_at_ms;
+    uint8_t timestamp_valid;
+};
+
 struct host_transport_tx_slot {
     uint16_t length;
     uint8_t data[HOST_PROTOCOL_MAX_FRAME_SIZE];
@@ -90,7 +96,7 @@ struct host_transport {
     uint8_t initialized;
 
     struct host_protocol_parser rx_parser;
-    struct host_protocol_frame rx_frames[HOST_TRANSPORT_RX_FRAME_CAPACITY];
+    struct host_transport_rx_event rx_events[HOST_TRANSPORT_RX_FRAME_CAPACITY];
     size_t rx_head;
     size_t rx_tail;
     size_t rx_count;
@@ -126,7 +132,23 @@ int host_transport_feed_rx(struct host_transport *transport,
                            const uint8_t *data,
                            size_t length);
 
+/* 带有 UART 接收事件时间戳的输入接口；同一输入块中的帧共享该时间戳。 */
+int host_transport_feed_rx_at(struct host_transport *transport,
+                              const uint8_t *data,
+                              size_t length,
+                              uint32_t received_at_ms);
+
+/* 非阻塞地查看 FIFO 中 offset 位置的完整 RX 事件，不消费队列元素。 */
+int host_transport_peek_rx_event(
+    const struct host_transport *transport,
+    size_t offset,
+    struct host_transport_rx_event *event);
+
 /* 非阻塞地取出一个完整 RX 事件；没有事件时返回 HOST_TRANSPORT_ERR_RX_EMPTY。 */
+int host_transport_pop_rx_event(struct host_transport *transport,
+                                struct host_transport_rx_event *event);
+
+/* 兼容接口：只返回帧，不提供接收时间戳。 */
 int host_transport_pop_rx_frame(struct host_transport *transport,
                                 struct host_protocol_frame *frame);
 

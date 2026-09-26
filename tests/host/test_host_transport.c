@@ -129,6 +129,59 @@ static int test_split_rx(void)
     return 0;
 }
 
+static int test_rx_event_timestamps_and_peek(void)
+{
+    struct host_transport transport;
+    struct host_protocol_frame expected;
+    struct host_transport_rx_event event;
+    uint8_t wire[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t wire_length = 0U;
+    size_t split;
+
+    CHECK(make_request(&expected,
+                       11U,
+                       HOST_PROTOCOL_CMD_GET_STATUS,
+                       1U,
+                       NULL,
+                       0U) == 0);
+    CHECK(encode_frame(&expected, wire, sizeof(wire), &wire_length) ==
+          HOST_PROTOCOL_OK);
+    split = wire_length / 2U;
+
+    CHECK(host_transport_init(&transport) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_feed_rx_at(&transport, wire, split, 100U) ==
+          HOST_TRANSPORT_OK);
+    CHECK(host_transport_peek_rx_event(&transport, 0U, &event) ==
+          HOST_TRANSPORT_ERR_RX_EMPTY);
+    CHECK(host_transport_feed_rx_at(&transport, &wire[split],
+                                    wire_length - split, 101U) ==
+          HOST_TRANSPORT_OK);
+    CHECK(host_transport_peek_rx_event(&transport, 0U, &event) ==
+          HOST_TRANSPORT_OK);
+    CHECK(event.frame.sequence == expected.sequence);
+    CHECK(event.timestamp_valid != 0U);
+    CHECK(event.received_at_ms == 101U);
+    /* Peek preserves FIFO contents for the service's watchdog preflight. */
+    CHECK(host_transport_peek_rx_event(&transport, 0U, &event) ==
+          HOST_TRANSPORT_OK);
+    CHECK(host_transport_pop_rx_event(&transport, &event) == HOST_TRANSPORT_OK);
+    CHECK(event.timestamp_valid != 0U);
+    CHECK(event.received_at_ms == 101U);
+    CHECK(host_transport_pop_rx_event(&transport, &event) ==
+          HOST_TRANSPORT_ERR_RX_EMPTY);
+
+    /* Legacy feeds remain valid but explicitly carry no receive timestamp. */
+    expected.sequence = 12U;
+    CHECK(encode_frame(&expected, wire, sizeof(wire), &wire_length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(host_transport_feed_rx(&transport, wire, wire_length) ==
+          HOST_TRANSPORT_OK);
+    CHECK(host_transport_pop_rx_event(&transport, &event) == HOST_TRANSPORT_OK);
+    CHECK(event.frame.sequence == expected.sequence);
+    CHECK(event.timestamp_valid == 0U);
+    return 0;
+}
+
 static int test_concatenated_rx(void)
 {
     struct host_transport transport;
@@ -407,6 +460,7 @@ static int test_tx_full_and_status_drop_policy(void)
 int main(void)
 {
     CHECK(test_split_rx() == 0);
+    CHECK(test_rx_event_timestamps_and_peek() == 0);
     CHECK(test_concatenated_rx() == 0);
     CHECK(test_bad_crc_does_not_create_event() == 0);
     CHECK(test_rx_queue_full_is_bounded() == 0);
