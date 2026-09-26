@@ -175,3 +175,62 @@ target_include_directories(test_host_motor_port BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Host"
     "${REPO_ROOT}/Core/BSP/Motor")
 add_test(NAME host_motor_port COMMAND test_host_motor_port)
+
+# The RTOS queue adapter is introduced in the worker stage.  Keep its tests
+# isolated until the production API is present so the existing host test suite
+# remains buildable on the transition commit.
+set(HOST_MOTOR_ASYNC_PORT_SOURCE
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_async_port.c")
+set(HOST_MOTOR_ASYNC_PORT_HEADER
+    "${REPO_ROOT}/Core/BSP/Host/host_motor_async_port.h")
+if(EXISTS "${HOST_MOTOR_ASYNC_PORT_SOURCE}" AND
+   EXISTS "${HOST_MOTOR_ASYNC_PORT_HEADER}")
+    set(HOST_MOTOR_ASYNC_QUEUE_STUB_DIR
+        "${CMAKE_CURRENT_BINARY_DIR}/host_motor_async_queue_stub")
+    file(MAKE_DIRECTORY "${HOST_MOTOR_ASYNC_QUEUE_STUB_DIR}")
+    file(WRITE "${HOST_MOTOR_ASYNC_QUEUE_STUB_DIR}/queue.h" [=[
+#ifndef TEST_QUEUE_H
+#define TEST_QUEUE_H
+
+#include "FreeRTOS.h"
+
+typedef unsigned UBaseType_t;
+typedef struct test_queue *QueueHandle_t;
+
+#ifndef pdPASS
+#define pdPASS pdTRUE
+#endif
+
+QueueHandle_t xQueueCreate(UBaseType_t length, UBaseType_t item_size);
+BaseType_t xQueueSend(QueueHandle_t queue,
+                      const void *item,
+                      TickType_t ticks_to_wait);
+BaseType_t xQueueReceive(QueueHandle_t queue,
+                         void *item,
+                         TickType_t ticks_to_wait);
+UBaseType_t uxQueueMessagesWaiting(QueueHandle_t queue);
+void vQueueDelete(QueueHandle_t queue);
+
+#endif /* TEST_QUEUE_H */
+]=])
+
+    add_executable(test_host_motor_async_port
+        test_host_motor_async_port.c
+        fake_freertos.c
+        "${HOST_MOTOR_ASYNC_PORT_SOURCE}"
+        "${REPO_ROOT}/Core/BSP/Host/host_motor_port.c"
+        "${REPO_ROOT}/Core/BSP/Host/host_motor_executor.c"
+        "${REPO_ROOT}/Core/BSP/Host/host_motor_worker.c"
+        "${REPO_ROOT}/Core/BSP/Host/host_motor_job.c"
+        "${REPO_ROOT}/Core/BSP/Motor/motor_base.c")
+    target_include_directories(test_host_motor_async_port BEFORE PRIVATE
+        "${HOST_MOTOR_ASYNC_QUEUE_STUB_DIR}"
+        "${HOST_STUBS}"
+        "${CMAKE_CURRENT_LIST_DIR}"
+        "${REPO_ROOT}/Core/BSP/Host"
+        "${REPO_ROOT}/Core/BSP/Motor")
+    add_test(NAME host_motor_async_port COMMAND test_host_motor_async_port)
+else()
+    message(STATUS
+        "Skipping host_motor_async_port: planned async port API is not present")
+endif()

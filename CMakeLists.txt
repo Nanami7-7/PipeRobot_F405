@@ -64,6 +64,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_executor.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_worker.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_motor_async_port.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_dispatch.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Host/host_service.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/Board/motors.c
