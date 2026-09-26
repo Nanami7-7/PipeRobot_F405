@@ -31,9 +31,10 @@ extern "C" {
  *
  * 本对象不拥有 Job Port 或电机对象，也不访问 UART、DMA 或 FreeRTOS。
  * 初始化对象必须是静态存储对象，或由调用者先以 {0} 清零；活动对象不得
- * 通过再次 init 覆盖。当前迁移阶段要求注入的端口在 submit 后立即可取到
- * 对应 Completion；真正异步端口和跨任务队列将在后续阶段接入。所有函数
- * 都应在同一个任务上下文中调用，ISR 只能把收到的字节交接给
+ * 通过再次 init 覆盖。注入的端口可以在 submit 后延迟产生 Completion；
+ * 在匹配 Completion 到达前，本对象不会生成成功响应。同步端口仍可在同一
+ * 次 service_process 调用中完成，便于兼容现有运行时和测试。所有函数都应
+ * 在同一个任务上下文中调用，ISR 只能把收到的字节交接给
  * host_service_feed_rx() 或 host_service_feed_rx_at() 的上层任务。
  */
 struct host_service {
@@ -46,6 +47,19 @@ struct host_service {
     uint32_t status_period_ms;
     uint32_t next_status_ms;
     uint16_t next_status_sequence;
+
+    /*
+     * 每类异步 Job 只有一个未完成槽位；状态读取按轴分别限流。
+     * 这些槽位只保存 Job 元数据，不保存待处理 Completion。
+     */
+    bool pending_command_valid;
+    struct host_motor_job pending_command;
+    bool pending_user_safety_valid;
+    struct host_motor_job pending_user_safety;
+    bool pending_watchdog_valid;
+    struct host_motor_job pending_watchdog;
+    bool pending_status_valid[HOST_DISPATCH_AXIS_COUNT];
+    struct host_motor_job pending_status[HOST_DISPATCH_AXIS_COUNT];
 
     /* 看门狗锁存后的安全停机只执行一次；结果按轴保留供诊断和测试读取。 */
     bool watchdog_stop_attempted;

@@ -87,7 +87,26 @@ static const struct motor_motion_ops fake_motor_motion_ops = {
     .move_relative = fake_motor_move_relative,
 };
 
-static int fake_motor_setup(struct fake_motor *motor, const char *name)
+static int fake_motor_get_status(struct motor_base *base,
+                                 struct motor_status *status)
+{
+    (void)base;
+    if (status == NULL) {
+        return MOTOR_ERR_INVALID;
+    }
+    memset(status, 0, sizeof(*status));
+    return MOTOR_OK;
+}
+
+static const struct motor_feedback_ops fake_status_feedback_ops = {
+    .capability_mask = MOTOR_CAP_GET_STATUS,
+    .get_status = fake_motor_get_status,
+};
+
+static int fake_motor_setup_with_feedback(
+    struct fake_motor *motor,
+    const char *name,
+    const struct motor_feedback_ops *feedback_ops)
 {
     int ret;
 
@@ -97,11 +116,16 @@ static int fake_motor_setup(struct fake_motor *motor, const char *name)
     motor->move_relative_result = MOTOR_OK;
 
     ret = motor_base_init(&motor->base, name, &fake_motor_ops,
-                          &fake_motor_motion_ops, NULL, NULL);
+                          &fake_motor_motion_ops, feedback_ops, NULL);
     if (ret != MOTOR_OK) {
         return ret;
     }
     return motor_init(&motor->base);
+}
+
+static int fake_motor_setup(struct fake_motor *motor, const char *name)
+{
+    return fake_motor_setup_with_feedback(motor, name, NULL);
 }
 
 static int fake_motor_cleanup(struct fake_motor *motor)
@@ -725,6 +749,300 @@ static int test_status_port_error_preserves_watchdog_snapshot(void)
     CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
     return 0;
 }
+struct deferred_port_fixture {
+    struct host_motor_job_port port;
+    struct host_motor_job pending_job;
+    struct host_motor_job last_job;
+    bool pending_job_valid;
+    bool completion_valid;
+    struct host_motor_completion completion;
+    struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT];
+};
+
+static int deferred_port_submit_common(
+    void *context,
+    const struct host_motor_job *job)
+{
+    struct deferred_port_fixture *fixture =
+        (struct deferred_port_fixture *)context;
+
+    if (fixture == NULL || job == NULL || !job->valid) {
+        return HOST_MOTOR_PORT_ERR_INVALID_JOB;
+    }
+    if (fixture->pending_job_valid || fixture->completion_valid) {
+        return HOST_MOTOR_PORT_ERR_BUSY;
+    }
+    fixture->pending_job = *job;
+    fixture->last_job = *job;
+    fixture->pending_job_valid = true;
+    return HOST_MOTOR_PORT_OK;
+}
+
+static int deferred_port_submit(void *context,
+                                const struct host_motor_job *job)
+{
+    return deferred_port_submit_common(context, job);
+}
+
+static int deferred_port_submit_safety(
+    void *context,
+    const struct host_motor_job *job)
+{
+    return deferred_port_submit_common(context, job);
+}
+
+static int deferred_port_pop_completion(
+    void *context,
+    struct host_motor_completion *completion)
+{
+    struct deferred_port_fixture *fixture =
+        (struct deferred_port_fixture *)context;
+
+    if (fixture == NULL || completion == NULL) {
+        return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
+    }
+    if (!fixture->completion_valid) {
+        return HOST_MOTOR_PORT_ERR_EMPTY;
+    }
+    *completion = fixture->completion;
+    fixture->completion_valid = false;
+    fixture->pending_job_valid = false;
+    return HOST_MOTOR_PORT_OK;
+}
+
+static int deferred_port_cancel_pending(
+    void *context,
+    enum host_motor_job_cancel_reason reason,
+    const struct host_motor_worker_cancel_filter *filter,
+    size_t *cancelled_count)
+{
+    (void)context;
+    (void)reason;
+    (void)filter;
+    if (cancelled_count != NULL) {
+        *cancelled_count = 0U;
+    }
+    return HOST_MOTOR_PORT_ERR_NOT_SUPPORTED;
+}
+
+static const struct host_motor_job_port_ops deferred_port_ops = {
+    .submit = deferred_port_submit,
+    .submit_safety = deferred_port_submit_safety,
+    .pop_completion = deferred_port_pop_completion,
+    .cancel_pending = deferred_port_cancel_pending,
+};
+
+static void deferred_port_init(
+    struct deferred_port_fixture *fixture,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT])
+{
+    memset(fixture, 0, sizeof(*fixture));
+    fixture->port.ops = &deferred_port_ops;
+    fixture->port.context = fixture;
+    memcpy(fixture->axes, axes, sizeof(fixture->axes));
+}
+
+static int deferred_port_inject_execute(
+    struct deferred_port_fixture *fixture)
+{
+    int ret;
+
+    if (fixture == NULL || !fixture->last_job.valid ||
+        fixture->completion_valid) {
+        return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
+    }
+    ret = host_motor_job_execute(&fixture->last_job, fixture->axes,
+                                 &fixture->completion);
+    if (!fixture->completion.valid) {
+        return HOST_MOTOR_PORT_ERR_EXECUTION;
+    }
+    fixture->completion_valid = true;
+    return ret == MOTOR_OK ? HOST_MOTOR_PORT_OK : ret;
+}
+
+static int deferred_port_inject_synthetic(
+    struct deferred_port_fixture *fixture)
+{
+    struct host_motor_completion *completion;
+
+    if (fixture == NULL || !fixture->last_job.valid ||
+        fixture->completion_valid) {
+        return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
+    }
+    completion = &fixture->completion;
+    host_motor_completion_init(completion);
+    completion->valid = true;
+    completion->response_required = fixture->last_job.response_required;
+    completion->source = fixture->last_job.source;
+    completion->response_kind = fixture->last_job.response_kind;
+    completion->operation = fixture->last_job.operation;
+    completion->sequence = fixture->last_job.sequence;
+    completion->command = fixture->last_job.command;
+    completion->axis = fixture->last_job.axis;
+    completion->protocol_result_valid = true;
+    completion->protocol_result = HOST_PROTOCOL_RESULT_OK;
+    completion->motor_result = MOTOR_OK;
+    fixture->completion_valid = true;
+    return HOST_MOTOR_PORT_OK;
+}
+
+static int test_deferred_command_waits_for_completion(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "deferred-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    deferred_port_init(&port_fixture, axes);
+    CHECK(host_service_init(&service, axes, &port_fixture.port, 0U) ==
+          HOST_SERVICE_OK);
+    service.status_period_ms = UINT32_MAX;
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(feed_move_relative(&service, 2U, 1U, 100, 1U) == HOST_SERVICE_OK);
+    CHECK(axis1.move_relative_calls == 0U);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(service.pending_command_valid);
+
+    CHECK(deferred_port_inject_execute(&port_fixture) == HOST_MOTOR_PORT_OK);
+    CHECK(axis1.move_relative_calls == 1U);
+    CHECK(host_service_process(&service, 2U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 2U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(!service.pending_command_valid);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_deferred_completion_is_drained_before_next_request(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "deferred-order-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    deferred_port_init(&port_fixture, axes);
+    CHECK(host_service_init(&service, axes, &port_fixture.port, 0U) ==
+          HOST_SERVICE_OK);
+    service.status_period_ms = UINT32_MAX;
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(feed_move_relative(&service, 20U, 1U, 100, 1U) == HOST_SERVICE_OK);
+    CHECK(deferred_port_inject_synthetic(&port_fixture) == HOST_MOTOR_PORT_OK);
+
+    /*
+     * Completion 20 is already available but has not been consumed. The
+     * service must drain it before accepting request 21; otherwise the
+     * pending slot would incorrectly make the second request BUSY.
+     */
+    CHECK(feed_move_relative(&service, 21U, 1U, 200, 2U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 20U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(service.pending_command_valid);
+    CHECK(port_fixture.last_job.sequence == 21U);
+    CHECK(axis1.move_relative_calls == 0U);
+
+    CHECK(deferred_port_inject_execute(&port_fixture) == HOST_MOTOR_PORT_OK);
+    CHECK(host_service_process(&service, 3U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 21U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(axis1.move_relative_calls == 1U);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_deferred_completion_identity_mismatch_is_not_accepted(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "identity-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    deferred_port_init(&port_fixture, axes);
+    CHECK(host_service_init(&service, axes, &port_fixture.port, 0U) ==
+          HOST_SERVICE_OK);
+    service.status_period_ms = UINT32_MAX;
+
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(feed_move_relative(&service, 10U, 1U, 50, 1U) == HOST_SERVICE_OK);
+    CHECK(deferred_port_inject_synthetic(&port_fixture) == HOST_MOTOR_PORT_OK);
+    port_fixture.completion.sequence = 11U;
+    CHECK(host_service_process(&service, 2U) == HOST_SERVICE_ERR_COMPLETION);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(service.pending_command_valid);
+    CHECK(axis1.move_relative_calls == 0U);
+
+    CHECK(deferred_port_inject_execute(&port_fixture) == HOST_MOTOR_PORT_OK);
+    CHECK(host_service_process(&service, 3U) == HOST_SERVICE_OK);
+    CHECK(expect_response(&service, 10U, HOST_PROTOCOL_CMD_MOVE_RELATIVE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_deferred_status_completion_is_status_frame(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct host_protocol_frame frame;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup_with_feedback(&axis1, "deferred-status-axis-1",
+                                       &fake_status_feedback_ops) == MOTOR_OK);
+    axes[0] = &axis1.base;
+    deferred_port_init(&port_fixture, axes);
+    CHECK(host_service_init(&service, axes, &port_fixture.port, 0U) ==
+          HOST_SERVICE_OK);
+    service.status_period_ms = UINT32_MAX;
+    CHECK(feed_request(&service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+
+    CHECK(host_service_publish_status(&service, 1U) == HOST_SERVICE_OK);
+    /* 手动发布会重算下一次周期；测试中显式禁止后续周期，避免 UINT32 溢出被解释为到期。 */
+    service.next_status_ms = UINT32_C(1000000);
+    /* 轴 2、3 因共享过渡端口忙而先得到固定失败状态帧。 */
+    CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
+    CHECK(frame.type == HOST_PROTOCOL_TYPE_STATUS);
+    CHECK(frame.axis == 2U);
+    CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
+    CHECK(frame.type == HOST_PROTOCOL_TYPE_STATUS);
+    CHECK(frame.axis == 3U);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(port_fixture.pending_job_valid);
+
+    CHECK(deferred_port_inject_synthetic(&port_fixture) == HOST_MOTOR_PORT_OK);
+    CHECK(host_service_process(&service, 2U) == HOST_SERVICE_OK);
+    CHECK(pop_frame(&service, &frame) == HOST_PROTOCOL_OK);
+    CHECK(frame.type == HOST_PROTOCOL_TYPE_STATUS);
+    CHECK(frame.command == HOST_PROTOCOL_CMD_GET_STATUS);
+    CHECK(frame.axis == 1U);
+    CHECK(frame.payload_length == HOST_STATUS_REPORTER_STATUS_PAYLOAD_SIZE);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
 int main(void)
 {
     CHECK(test_existing_service_protocol_flow() == 0);
@@ -734,6 +1052,10 @@ int main(void)
     CHECK(test_timely_queued_heartbeat_does_not_false_latch() == 0);
     CHECK(test_expired_lease_stops_before_queued_motion() == 0);
     CHECK(test_status_port_error_preserves_watchdog_snapshot() == 0);
+    CHECK(test_deferred_command_waits_for_completion() == 0);
+    CHECK(test_deferred_completion_is_drained_before_next_request() == 0);
+    CHECK(test_deferred_completion_identity_mismatch_is_not_accepted() == 0);
+    CHECK(test_deferred_status_completion_is_status_frame() == 0);
     puts("host_service tests passed");
     return 0;
 }

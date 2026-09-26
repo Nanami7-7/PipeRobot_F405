@@ -24,7 +24,12 @@ static int validate_port(const struct host_motor_job_port *port)
     if (port == NULL) {
         return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
     }
-    if (port->ops == NULL || port->context == NULL) {
+    /*
+     * context is an opaque implementation detail and may legitimately be
+     * NULL for a stateless adapter (for example, a test/fault-injection
+     * port). Implementations that need context validate it themselves.
+     */
+    if (port->ops == NULL) {
         return HOST_MOTOR_PORT_ERR_NOT_BOUND;
     }
     return HOST_MOTOR_PORT_OK;
