@@ -106,6 +106,260 @@ static int publish_completion(
     return HOST_MOTOR_PORT_OK;
 }
 
+static bool async_cancel_reason_is_valid(
+    enum host_motor_job_cancel_reason reason)
+{
+    switch (reason) {
+    case HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED:
+    case HOST_MOTOR_JOB_CANCEL_WATCHDOG:
+    case HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED:
+        return true;
+    case HOST_MOTOR_JOB_CANCEL_NONE:
+    default:
+        return false;
+    }
+}
+
+static bool async_cancel_filter_is_valid(
+    const struct host_motor_worker_cancel_filter *filter)
+{
+    return filter != NULL &&
+           (!filter->match_axis ||
+            (filter->axis >= 1U &&
+             filter->axis <= HOST_MOTOR_JOB_AXIS_COUNT));
+}
+
+/* 与 host_motor_worker 的取消筛选保持相同的值语义。 */
+static bool async_job_is_motion(const struct host_motor_job *job)
+{
+    if (job == NULL) {
+        return false;
+    }
+
+    switch (job->operation) {
+    case HOST_MOTOR_JOB_MOVE_RELATIVE:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
+    case HOST_MOTOR_JOB_SET_VELOCITY:
+        return true;
+    case HOST_MOTOR_JOB_NONE:
+    case HOST_MOTOR_JOB_DEVICE_INFO:
+    case HOST_MOTOR_JOB_HEARTBEAT:
+    case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
+    case HOST_MOTOR_JOB_ENABLE:
+    case HOST_MOTOR_JOB_DISABLE:
+    case HOST_MOTOR_JOB_STOP:
+    case HOST_MOTOR_JOB_STOP_ALL:
+    case HOST_MOTOR_JOB_GET_STATUS:
+    case HOST_MOTOR_JOB_GET_MODE:
+    case HOST_MOTOR_JOB_SET_MODE:
+    default:
+        return false;
+    }
+}
+
+static bool async_job_matches_cancel_filter(
+    const struct host_motor_job *job,
+    const struct host_motor_worker_cancel_filter *filter)
+{
+    if (job == NULL || filter == NULL) {
+        return false;
+    }
+    if (filter->match_axis && job->axis != filter->axis) {
+        return false;
+    }
+    if (filter->motion_only && !async_job_is_motion(job)) {
+        return false;
+    }
+    return true;
+}
+
+static void async_make_cancelled_completion(
+    const struct host_motor_job *job,
+    enum host_motor_job_cancel_reason reason,
+    struct host_motor_completion *completion)
+{
+    host_motor_completion_init(completion);
+    completion->valid = true;
+    completion->response_required = job->response_required;
+    completion->source = job->source;
+    completion->response_kind = job->response_kind;
+    completion->operation = job->operation;
+    completion->sequence = job->sequence;
+    completion->command = job->command;
+    completion->axis = job->axis;
+    host_motor_completion_mark_cancelled(completion, reason);
+}
+
+static int async_restore_normal_jobs(
+    struct host_motor_async_port *port,
+    const struct host_motor_job *jobs,
+    size_t job_count)
+{
+    size_t index;
+
+    for (index = 0U; index < job_count; ++index) {
+        if (xQueueSend(port->normal_queue, &jobs[index], (TickType_t)0U) !=
+            pdPASS) {
+            return HOST_MOTOR_PORT_ERR_EXECUTION;
+        }
+    }
+    return HOST_MOTOR_PORT_OK;
+}
+
+static size_t async_completion_slots_available(
+    const struct host_motor_async_port *port)
+{
+    size_t queued = (size_t)uxQueueMessagesWaiting(port->completion_queue);
+    size_t capacity = (size_t)HOST_MOTOR_ASYNC_COMPLETION_QUEUE_CAPACITY;
+    size_t available = queued < capacity ? capacity - queued : 0U;
+
+    if (!port->pending_completion_valid) {
+        ++available;
+    }
+    return available;
+}
+
+/* 调用者必须已经持有 port->mutex，且 port->executing 为 false。 */
+static int async_cancel_queued_jobs_locked(
+    struct host_motor_async_port *port,
+    enum host_motor_job_cancel_reason reason,
+    const struct host_motor_worker_cancel_filter *filter,
+    size_t *cancelled_count)
+{
+    struct host_motor_job queued[HOST_MOTOR_ASYNC_NORMAL_QUEUE_CAPACITY];
+    size_t queued_count;
+    size_t matching_count = 0U;
+    size_t index;
+    int ret;
+
+    if (cancelled_count == NULL || !async_cancel_reason_is_valid(reason) ||
+        !async_cancel_filter_is_valid(filter)) {
+        return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
+    }
+    *cancelled_count = 0U;
+    if (port->executing) {
+        return HOST_MOTOR_PORT_ERR_BUSY;
+    }
+
+    queued_count = (size_t)uxQueueMessagesWaiting(port->normal_queue);
+    if (queued_count > HOST_MOTOR_ASYNC_NORMAL_QUEUE_CAPACITY) {
+        return HOST_MOTOR_PORT_ERR_EXECUTION;
+    }
+
+    for (index = 0U; index < queued_count; ++index) {
+        if (xQueueReceive(port->normal_queue, &queued[index],
+                          (TickType_t)0U) != pdPASS) {
+            ret = async_restore_normal_jobs(port, queued, index);
+            return ret == HOST_MOTOR_PORT_OK
+                       ? HOST_MOTOR_PORT_ERR_EXECUTION
+                       : ret;
+        }
+        if (async_job_matches_cancel_filter(&queued[index], filter)) {
+            ++matching_count;
+        }
+    }
+
+    /* 先做容量预检，确保不会移除 Job 后才发现 Completion 无处保存。 */
+    if (matching_count > async_completion_slots_available(port)) {
+        ret = async_restore_normal_jobs(port, queued, queued_count);
+        return ret == HOST_MOTOR_PORT_OK
+                   ? HOST_MOTOR_PORT_ERR_COMPLETION_FULL
+                   : ret;
+    }
+
+    for (index = 0U; index < queued_count; ++index) {
+        if (async_job_matches_cancel_filter(&queued[index], filter)) {
+            struct host_motor_completion completion;
+
+            async_make_cancelled_completion(&queued[index], reason,
+                                            &completion);
+            ret = publish_completion(port, &completion);
+            if (ret != HOST_MOTOR_PORT_OK) {
+                /* 预检已保证此分支不会发生；若底层队列实现异常，至少
+                 * 保留明确错误，不把取消误报为成功。 */
+                port->last_error = ret;
+                return ret;
+            }
+            ++*cancelled_count;
+        } else if (xQueueSend(port->normal_queue, &queued[index],
+                              (TickType_t)0U) != pdPASS) {
+            port->last_error = HOST_MOTOR_PORT_ERR_EXECUTION;
+            return HOST_MOTOR_PORT_ERR_EXECUTION;
+        }
+    }
+
+    return HOST_MOTOR_PORT_OK;
+}
+
+static void async_clear_pending_cancel(struct host_motor_async_port *port)
+{
+    port->pending_cancel_valid = false;
+    port->pending_cancel_reason = HOST_MOTOR_JOB_CANCEL_NONE;
+    memset(&port->pending_cancel_filter, 0,
+           sizeof(port->pending_cancel_filter));
+}
+
+static int async_apply_pending_cancel_locked(
+    struct host_motor_async_port *port)
+{
+    size_t cancelled_count;
+    int ret;
+
+    if (!port->pending_cancel_valid) {
+        return HOST_MOTOR_PORT_OK;
+    }
+    ret = async_cancel_queued_jobs_locked(
+        port, port->pending_cancel_reason, &port->pending_cancel_filter,
+        &cancelled_count);
+    if (ret == HOST_MOTOR_PORT_OK) {
+        async_clear_pending_cancel(port);
+    }
+    return ret;
+}
+
+static bool async_get_safety_cancel_filter(
+    const struct host_motor_job *job,
+    enum host_motor_job_cancel_reason *reason,
+    struct host_motor_worker_cancel_filter *filter)
+{
+    if (job == NULL || reason == NULL || filter == NULL) {
+        return false;
+    }
+
+    memset(filter, 0, sizeof(*filter));
+    filter->motion_only = true;
+    *reason = job->source == HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY
+                  ? HOST_MOTOR_JOB_CANCEL_WATCHDOG
+                  : HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED;
+
+    switch (job->operation) {
+    case HOST_MOTOR_JOB_STOP:
+        if (job->axis < 1U || job->axis > HOST_MOTOR_JOB_AXIS_COUNT) {
+            return false;
+        }
+        filter->match_axis = true;
+        filter->axis = job->axis;
+        return true;
+    case HOST_MOTOR_JOB_STOP_ALL:
+        filter->match_axis = false;
+        return true;
+    case HOST_MOTOR_JOB_NONE:
+    case HOST_MOTOR_JOB_DEVICE_INFO:
+    case HOST_MOTOR_JOB_HEARTBEAT:
+    case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
+    case HOST_MOTOR_JOB_ENABLE:
+    case HOST_MOTOR_JOB_DISABLE:
+    case HOST_MOTOR_JOB_MOVE_RELATIVE:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
+    case HOST_MOTOR_JOB_SET_VELOCITY:
+    case HOST_MOTOR_JOB_GET_STATUS:
+    case HOST_MOTOR_JOB_GET_MODE:
+    case HOST_MOTOR_JOB_SET_MODE:
+    default:
+        return false;
+    }
+}
+
 static void make_infrastructure_completion(
     const struct host_motor_job *job,
     struct host_motor_completion *completion)
@@ -169,7 +423,85 @@ static int async_submit_safety(
     void *context,
     const struct host_motor_job *job)
 {
-    return async_submit(context, job, true);
+    struct host_motor_async_port *port =
+        (struct host_motor_async_port *)context;
+    struct host_motor_worker_cancel_filter filter;
+    enum host_motor_job_cancel_reason reason;
+    bool cancel_motion;
+    int ret;
+
+    if (!async_job_is_valid(job) ||
+        !host_motor_job_operation_is_safety(job->operation)) {
+        return HOST_MOTOR_PORT_ERR_INVALID_JOB;
+    }
+    if (!async_port_is_ready(port)) {
+        return HOST_MOTOR_PORT_ERR_NOT_INITIALIZED;
+    }
+
+    cancel_motion = async_get_safety_cancel_filter(job, &reason, &filter);
+    ret = async_lock(port, (TickType_t)0U);
+    if (ret != HOST_MOTOR_PORT_OK) {
+        return ret;
+    }
+    if (!async_port_is_ready(port)) {
+        async_unlock(port);
+        return HOST_MOTOR_PORT_ERR_NOT_INITIALIZED;
+    }
+
+    if (uxQueueMessagesWaiting(port->safety_queue) >=
+        (UBaseType_t)HOST_MOTOR_ASYNC_SAFETY_QUEUE_CAPACITY) {
+        async_unlock(port);
+        return HOST_MOTOR_PORT_ERR_QUEUE_FULL;
+    }
+
+    /* 上一笔正在执行的停止请求会在当前事务结束后应用；在它应用前，
+     * 不再接受第二个会改变取消范围的停止请求，避免丢失安全语义。 */
+    if (port->pending_cancel_valid && cancel_motion) {
+        async_unlock(port);
+        return HOST_MOTOR_PORT_ERR_BUSY;
+    }
+
+    /* 执行中的事务不持有端口锁。将取消请求挂起，并先把安全 Job
+     * 入队；process_one() 会在取下一笔 Job 前原子地清理普通队列。 */
+    if (cancel_motion && port->executing) {
+        ret = xQueueSend(port->safety_queue, job, (TickType_t)0U) == pdPASS
+                  ? HOST_MOTOR_PORT_OK
+                  : HOST_MOTOR_PORT_ERR_QUEUE_FULL;
+        if (ret == HOST_MOTOR_PORT_OK) {
+            port->pending_cancel_valid = true;
+            port->pending_cancel_reason = reason;
+            port->pending_cancel_filter = filter;
+        }
+        async_unlock(port);
+        return ret;
+    }
+
+    /* 如果上一个事务刚结束但 MotorControlTask 尚未进入下一轮，先完成
+     * 延迟取消；否则普通 Job 可能在新的安全 Job 之前继续留在队列中。 */
+    if (port->pending_cancel_valid) {
+        ret = async_apply_pending_cancel_locked(port);
+        if (ret != HOST_MOTOR_PORT_OK) {
+            async_unlock(port);
+            return ret;
+        }
+    }
+
+    if (cancel_motion) {
+        size_t cancelled_count;
+
+        ret = async_cancel_queued_jobs_locked(
+            port, reason, &filter, &cancelled_count);
+        if (ret != HOST_MOTOR_PORT_OK) {
+            async_unlock(port);
+            return ret;
+        }
+    }
+
+    ret = xQueueSend(port->safety_queue, job, (TickType_t)0U) == pdPASS
+              ? HOST_MOTOR_PORT_OK
+              : HOST_MOTOR_PORT_ERR_QUEUE_FULL;
+    async_unlock(port);
+    return ret;
 }
 
 static int async_pop_completion(
@@ -227,9 +559,8 @@ static int async_cancel_pending(
         (struct host_motor_async_port *)context;
     int ret;
 
-    (void)reason;
-    (void)filter;
-    if (cancelled_count == NULL) {
+    if (cancelled_count == NULL || !async_cancel_reason_is_valid(reason) ||
+        !async_cancel_filter_is_valid(filter)) {
         return HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT;
     }
     *cancelled_count = 0U;
@@ -245,11 +576,23 @@ static int async_cancel_pending(
         async_unlock(port);
         return HOST_MOTOR_PORT_ERR_NOT_INITIALIZED;
     }
+    if (port->executing) {
+        async_unlock(port);
+        return HOST_MOTOR_PORT_ERR_BUSY;
+    }
 
-    /* 阶段 3 只建立跨任务端口边界；队列筛选和取消 Completion 在安全
-     * 队列阶段实现。明确返回 NOT_SUPPORTED，绝不静默丢弃 Job。 */
+    if (port->pending_cancel_valid) {
+        ret = async_apply_pending_cancel_locked(port);
+        if (ret != HOST_MOTOR_PORT_OK) {
+            async_unlock(port);
+            return ret;
+        }
+    }
+
+    ret = async_cancel_queued_jobs_locked(
+        port, reason, filter, cancelled_count);
     async_unlock(port);
-    return HOST_MOTOR_PORT_ERR_NOT_SUPPORTED;
+    return ret;
 }
 
 static const struct host_motor_job_port_ops async_port_ops = {
@@ -344,7 +687,8 @@ int host_motor_async_port_deinit(struct host_motor_async_port *port)
         uxQueueMessagesWaiting(port->normal_queue) != 0U ||
         uxQueueMessagesWaiting(port->safety_queue) != 0U ||
         uxQueueMessagesWaiting(port->completion_queue) != 0U ||
-        port->pending_completion_valid) {
+        port->pending_completion_valid ||
+        port->pending_cancel_valid) {
         async_unlock(port);
         return HOST_MOTOR_PORT_ERR_BUSY;
     }
@@ -393,6 +737,15 @@ int host_motor_async_port_process_one(struct host_motor_async_port *port)
     }
 
     ret = flush_pending_completion(port);
+    if (ret != HOST_MOTOR_PORT_OK) {
+        port->last_error = ret;
+        async_unlock(port);
+        return ret;
+    }
+
+    /* 当前事务结束后，安全停止要求的延迟取消必须先于任何下一笔
+     * Job 应用。否则普通运动可能在 STOP/STOP_ALL 后继续执行。 */
+    ret = async_apply_pending_cancel_locked(port);
     if (ret != HOST_MOTOR_PORT_OK) {
         port->last_error = ret;
         async_unlock(port);

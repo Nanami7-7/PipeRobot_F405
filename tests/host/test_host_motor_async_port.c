@@ -189,7 +189,11 @@ static int fixture_init(struct async_fixture *fixture)
 
     fixture->motor.move_result = MOTOR_OK;
     fixture->motor.stop_result = MOTOR_OK;
-    fixture->axes[0] = &fixture->motor.base;
+    /* Map all logical axes to the same fake object so STOP_ALL can verify
+     * that it attempts every axis without adding three identical fixtures. */
+    for (size_t axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
+        fixture->axes[axis] = &fixture->motor.base;
+    }
 
     CHECK(motor_base_init(&fixture->motor.base,
                           "async-port-test-axis",
@@ -262,12 +266,19 @@ static int pop_completion(
                                                completion);
 }
 
+static int assert_cancelled_completion(
+    const struct host_motor_completion *completion,
+    const struct host_motor_job *job);
+
 static int test_safety_priority_and_completion_identity(void)
 {
     struct async_fixture fixture;
     struct host_motor_job normal_job;
     struct host_motor_job safety_job;
     struct host_motor_completion completion;
+    bool normal_cancelled_seen = false;
+    bool safety_seen = false;
+    unsigned completion_count = 0U;
 
     CHECK(fixture_init(&fixture) == 0);
     normal_job = make_move_job(0x1001U);
@@ -276,34 +287,39 @@ static int test_safety_priority_and_completion_identity(void)
     CHECK(submit_normal(&fixture, &normal_job) == HOST_MOTOR_PORT_OK);
     CHECK(submit_safety(&fixture, &safety_job) == HOST_MOTOR_PORT_OK);
 
+    /* STOP 的提交会先取消仍排队的普通运动，再由安全队列执行 STOP。
+     * 两类 Completion 的入队顺序属于实现细节，必须按序号匹配。 */
     CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
           HOST_MOTOR_PORT_OK);
     CHECK(fixture.motor.stop_calls == 1U);
     CHECK(fixture.motor.move_calls == 0U);
     CHECK(fixture.motor.event_count == 1U);
     CHECK(fixture.motor.events[0] == 'S');
-    CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
-    CHECK(completion.valid);
-    CHECK(completion.operation == safety_job.operation);
-    CHECK(completion.sequence == safety_job.sequence);
-    CHECK(completion.command == safety_job.command);
-    CHECK(completion.axis == safety_job.axis);
-    CHECK(completion.motor_result == MOTOR_OK);
 
+    while (pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK) {
+        ++completion_count;
+        if (completion.sequence == safety_job.sequence) {
+            CHECK(!completion.cancelled);
+            CHECK(completion.valid);
+            CHECK(completion.operation == safety_job.operation);
+            CHECK(completion.command == safety_job.command);
+            CHECK(completion.axis == safety_job.axis);
+            CHECK(completion.motor_result == MOTOR_OK);
+            safety_seen = true;
+        } else if (completion.sequence == normal_job.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &normal_job) == 0);
+            normal_cancelled_seen = true;
+        } else {
+            CHECK(0 && "unexpected completion identity");
+        }
+    }
+
+    CHECK(completion_count == 2U);
+    CHECK(safety_seen);
+    CHECK(normal_cancelled_seen);
     CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
-          HOST_MOTOR_PORT_OK);
-    CHECK(fixture.motor.move_calls == 1U);
-    CHECK(fixture.motor.event_count == 2U);
-    CHECK(fixture.motor.events[1] == 'M');
-    CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
-    CHECK(completion.valid);
-    CHECK(completion.operation == normal_job.operation);
-    CHECK(completion.sequence == normal_job.sequence);
-    CHECK(completion.command == normal_job.command);
-    CHECK(completion.axis == normal_job.axis);
-    CHECK(completion.motor_result == MOTOR_OK);
-
-    CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_ERR_EMPTY);
+          HOST_MOTOR_PORT_ERR_EMPTY);
+    CHECK(fixture.motor.move_calls == 0U);
     CHECK(fixture_deinit(&fixture) == 0);
     return 0;
 }
@@ -394,53 +410,304 @@ static int test_deinit_refuses_pending_work_and_completion(void)
     return 0;
 }
 
-static int test_cancellation_contract_or_explicit_not_supported(void)
+static struct host_motor_job make_stop_all_job(uint16_t sequence)
+{
+    struct host_motor_job job;
+
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.operation = HOST_MOTOR_JOB_STOP_ALL;
+    job.sequence = sequence;
+    job.command = HOST_PROTOCOL_CMD_STOP_ALL;
+    job.axis = 0U;
+    return job;
+}
+
+static struct host_motor_worker_cancel_filter make_motion_filter(void)
+{
+    struct host_motor_worker_cancel_filter filter;
+
+    memset(&filter, 0, sizeof(filter));
+    filter.motion_only = true;
+    return filter;
+}
+
+static int assert_cancelled_completion(
+    const struct host_motor_completion *completion,
+    const struct host_motor_job *job)
+{
+    CHECK(completion != NULL);
+    CHECK(job != NULL);
+    CHECK(completion->valid);
+    CHECK(completion->cancelled);
+    CHECK(completion->cancel_reason ==
+          HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+    CHECK(completion->cancel_protocol_result ==
+          HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
+    CHECK(completion->protocol_result_valid);
+    CHECK(completion->protocol_result ==
+          HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
+    CHECK(completion->motor_result == MOTOR_ERR_BUSY);
+    CHECK(completion->operation == job->operation);
+    CHECK(completion->sequence == job->sequence);
+    CHECK(completion->command == job->command);
+    CHECK(completion->axis == job->axis);
+    return 0;
+}
+
+static int test_stop_submission_cancels_queued_motion(void)
 {
     struct async_fixture fixture;
-    struct host_motor_job job;
+    struct host_motor_job move_one;
+    struct host_motor_job move_two;
+    struct host_motor_job stop_job;
     struct host_motor_completion completion;
-    size_t cancelled_count = SIZE_MAX;
-    int cancel_result;
+    bool stop_seen = false;
+    bool move_one_seen = false;
+    bool move_two_seen = false;
+    unsigned index;
 
     CHECK(fixture_init(&fixture) == 0);
-    job = make_move_job(0x6001U);
-    CHECK(submit_normal(&fixture, &job) == HOST_MOTOR_PORT_OK);
+    move_one = make_move_job(0x6101U);
+    move_two = make_move_job(0x6102U);
+    stop_job = make_stop_job(0x6103U);
 
-    cancel_result = host_motor_job_port_cancel_pending(
+    CHECK(submit_normal(&fixture, &move_one) == HOST_MOTOR_PORT_OK);
+    CHECK(submit_normal(&fixture, &move_two) == HOST_MOTOR_PORT_OK);
+    CHECK(submit_safety(&fixture, &stop_job) == HOST_MOTOR_PORT_OK);
+
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_OK);
+    CHECK(fixture.motor.stop_calls == 1U);
+    CHECK(fixture.motor.move_calls == 0U);
+    CHECK(fixture.motor.event_count >= 1U);
+    CHECK(fixture.motor.events[0] == 'S');
+
+    for (index = 0U; index < 3U; ++index) {
+        CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
+        if (completion.sequence == stop_job.sequence) {
+            CHECK(!completion.cancelled);
+            CHECK(completion.operation == stop_job.operation);
+            CHECK(completion.command == stop_job.command);
+            CHECK(completion.axis == stop_job.axis);
+            stop_seen = true;
+        } else if (completion.sequence == move_one.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &move_one) == 0);
+            move_one_seen = true;
+        } else if (completion.sequence == move_two.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &move_two) == 0);
+            move_two_seen = true;
+        } else {
+            CHECK(0 && "unexpected completion identity");
+        }
+    }
+
+    CHECK(stop_seen);
+    CHECK(move_one_seen);
+    CHECK(move_two_seen);
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_ERR_EMPTY);
+    CHECK(fixture.motor.move_calls == 0U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_stop_all_submission_cancels_all_queued_motion(void)
+{
+    struct async_fixture fixture;
+    struct host_motor_job move_one;
+    struct host_motor_job move_two;
+    struct host_motor_job stop_all_job;
+    struct host_motor_completion completion;
+    bool stop_all_seen = false;
+    bool move_one_seen = false;
+    bool move_two_seen = false;
+    unsigned index;
+
+    CHECK(fixture_init(&fixture) == 0);
+    move_one = make_move_job(0x6201U);
+    move_two = make_move_job(0x6202U);
+    move_two.axis = 2U;
+    stop_all_job = make_stop_all_job(0x6203U);
+
+    CHECK(submit_normal(&fixture, &move_one) == HOST_MOTOR_PORT_OK);
+    CHECK(submit_normal(&fixture, &move_two) == HOST_MOTOR_PORT_OK);
+    CHECK(submit_safety(&fixture, &stop_all_job) == HOST_MOTOR_PORT_OK);
+
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_OK);
+    CHECK(fixture.motor.stop_calls == HOST_MOTOR_JOB_AXIS_COUNT);
+    CHECK(fixture.motor.move_calls == 0U);
+    CHECK(fixture.motor.event_count >= HOST_MOTOR_JOB_AXIS_COUNT);
+    CHECK(fixture.motor.events[0] == 'S');
+
+    for (index = 0U; index < 3U; ++index) {
+        CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
+        if (completion.sequence == stop_all_job.sequence) {
+            CHECK(!completion.cancelled);
+            CHECK(completion.operation == stop_all_job.operation);
+            CHECK(completion.command == stop_all_job.command);
+            CHECK(completion.axis == stop_all_job.axis);
+            stop_all_seen = true;
+        } else if (completion.sequence == move_one.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &move_one) == 0);
+            move_one_seen = true;
+        } else if (completion.sequence == move_two.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &move_two) == 0);
+            move_two_seen = true;
+        } else {
+            CHECK(0 && "unexpected completion identity");
+        }
+    }
+
+    CHECK(stop_all_seen);
+    CHECK(move_one_seen);
+    CHECK(move_two_seen);
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_ERR_EMPTY);
+    CHECK(fixture.motor.move_calls == 0U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_cancel_while_executing_returns_busy_and_safety_wins(void)
+{
+    struct async_fixture fixture;
+    struct host_motor_job normal_job;
+    struct host_motor_job safety_job;
+    struct host_motor_completion completion;
+    struct host_motor_worker_cancel_filter filter;
+    size_t cancelled_count = SIZE_MAX;
+    bool safety_seen = false;
+    int ret;
+
+    CHECK(fixture_init(&fixture) == 0);
+    normal_job = make_move_job(0x6301U);
+    safety_job = make_stop_job(0x6302U);
+    filter = make_motion_filter();
+
+    CHECK(submit_normal(&fixture, &normal_job) == HOST_MOTOR_PORT_OK);
+
+    /* 模拟 MotorControlTask 正在执行同步 Modbus 事务。取消接口只能
+     * 报 BUSY，不能绕过 Worker 直接改动其队列。 */
+    fixture.async_port.executing = true;
+    ret = host_motor_job_port_cancel_pending(
         &fixture.async_port.port,
         HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED,
-        NULL,
+        &filter,
         &cancelled_count);
-    CHECK(cancel_result == HOST_MOTOR_PORT_ERR_NOT_SUPPORTED ||
-          cancel_result == HOST_MOTOR_PORT_OK);
+    CHECK(ret == HOST_MOTOR_PORT_ERR_BUSY);
+    CHECK(cancelled_count == 0U);
 
-    if (cancel_result == HOST_MOTOR_PORT_ERR_NOT_SUPPORTED) {
-        CHECK(cancelled_count == 0U);
-        /* Unsupported cancellation must leave the accepted Job executable. */
+    /* 安全 Job 仍可进入高优先级队列；清除模拟的在途标记后，下一笔
+     * process_one 必须先执行 STOP，而不是先执行原来的 MOVE。 */
+    CHECK(submit_safety(&fixture, &safety_job) == HOST_MOTOR_PORT_OK);
+    fixture.async_port.executing = false;
+    ret = host_motor_async_port_process_one(&fixture.async_port);
+    CHECK(ret == HOST_MOTOR_PORT_OK || ret == HOST_MOTOR_PORT_ERR_EXECUTION);
+    CHECK(fixture.motor.stop_calls == 1U);
+    CHECK(fixture.motor.move_calls == 0U);
+    CHECK(fixture.motor.event_count >= 1U);
+    CHECK(fixture.motor.events[0] == 'S');
+
+    while ((ret = pop_completion(&fixture, &completion)) ==
+           HOST_MOTOR_PORT_OK) {
+        if (completion.sequence == safety_job.sequence) {
+            CHECK(!completion.cancelled);
+            CHECK(completion.operation == safety_job.operation);
+            safety_seen = true;
+        } else if (completion.sequence == normal_job.sequence) {
+            CHECK(assert_cancelled_completion(&completion, &normal_job) == 0);
+        } else {
+            CHECK(0 && "unexpected completion identity");
+        }
+    }
+    CHECK(ret == HOST_MOTOR_PORT_ERR_EMPTY);
+    CHECK(safety_seen);
+
+    /* 若实现把在途期间的取消延迟到安全事务完成后，下一轮也只能得到
+     * 原 Job 的取消 Completion；若实现仅保证安全优先，则普通 Job 也可
+     * 在 STOP 之后执行，但绝不能出现在 STOP 之前。 */
+    ret = host_motor_async_port_process_one(&fixture.async_port);
+    if (ret == HOST_MOTOR_PORT_OK || ret == HOST_MOTOR_PORT_ERR_EXECUTION) {
+        CHECK(fixture.motor.event_count >= 1U);
+        CHECK(fixture.motor.events[0] == 'S');
+    } else {
+        CHECK(ret == HOST_MOTOR_PORT_ERR_EMPTY);
+    }
+
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_completion_capacity_shortage_does_not_drop_jobs(void)
+{
+    struct async_fixture fixture;
+    struct host_motor_job fill_job;
+    struct host_motor_job pending_one;
+    struct host_motor_job pending_two;
+    struct host_motor_completion completion;
+    struct host_motor_worker_cancel_filter filter;
+    size_t cancelled_count = SIZE_MAX;
+    size_t index;
+    unsigned moves_before;
+    int ret;
+
+    CHECK(fixture_init(&fixture) == 0);
+
+    /* Fill the completion queue without consuming it.  The next two queued
+     * motions require two cancellation Completions, while the port only has
+     * its single overflow slot available. */
+    for (index = 0U;
+         index < HOST_MOTOR_ASYNC_COMPLETION_QUEUE_CAPACITY;
+         ++index) {
+        fill_job = make_move_job((uint16_t)(0x6400U + index));
+        CHECK(submit_normal(&fixture, &fill_job) == HOST_MOTOR_PORT_OK);
         CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
               HOST_MOTOR_PORT_OK);
+    }
+    CHECK(uxQueueMessagesWaiting(fixture.async_port.completion_queue) ==
+          HOST_MOTOR_ASYNC_COMPLETION_QUEUE_CAPACITY);
+
+    pending_one = make_move_job(0x6501U);
+    pending_two = make_move_job(0x6502U);
+    CHECK(submit_normal(&fixture, &pending_one) == HOST_MOTOR_PORT_OK);
+    CHECK(submit_normal(&fixture, &pending_two) == HOST_MOTOR_PORT_OK);
+    filter = make_motion_filter();
+
+    ret = host_motor_job_port_cancel_pending(
+        &fixture.async_port.port,
+        HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED,
+        &filter,
+        &cancelled_count);
+    CHECK(ret == HOST_MOTOR_PORT_ERR_COMPLETION_FULL);
+    CHECK(cancelled_count == 0U);
+
+    /* Drain the old Completions, then prove both accepted Jobs are still
+     * executable.  A capacity error must not silently delete either Job. */
+    for (index = 0U;
+         index < HOST_MOTOR_ASYNC_COMPLETION_QUEUE_CAPACITY;
+         ++index) {
         CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
         CHECK(completion.valid);
-        CHECK(completion.sequence == job.sequence);
-        CHECK(fixture.motor.move_calls == 1U);
-    } else {
-        CHECK(cancelled_count == 1U);
-        /* A supported cancel must publish the cancellation, not drop the Job. */
-        cancel_result = pop_completion(&fixture, &completion);
-        if (cancel_result == HOST_MOTOR_PORT_ERR_EMPTY) {
-            CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
-                  HOST_MOTOR_PORT_OK);
-            CHECK(pop_completion(&fixture, &completion) ==
-                  HOST_MOTOR_PORT_OK);
-        } else {
-            CHECK(cancel_result == HOST_MOTOR_PORT_OK);
-        }
-        CHECK(completion.valid);
-        CHECK(completion.cancelled);
-        CHECK(completion.cancel_reason == HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
-        CHECK(completion.sequence == job.sequence);
-        CHECK(fixture.motor.move_calls == 0U);
+        CHECK(!completion.cancelled);
     }
+
+    moves_before = fixture.motor.move_calls;
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_OK);
+    CHECK(host_motor_async_port_process_one(&fixture.async_port) ==
+          HOST_MOTOR_PORT_OK);
+    CHECK(fixture.motor.move_calls == moves_before + 2U);
+
+    CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
+    CHECK(completion.valid);
+    CHECK(!completion.cancelled);
+    CHECK(completion.sequence == pending_one.sequence);
+    CHECK(pop_completion(&fixture, &completion) == HOST_MOTOR_PORT_OK);
+    CHECK(completion.valid);
+    CHECK(!completion.cancelled);
+    CHECK(completion.sequence == pending_two.sequence);
 
     CHECK(fixture_deinit(&fixture) == 0);
     return 0;
@@ -452,7 +719,10 @@ int main(void)
     CHECK(test_normal_capacity_and_no_loss() == 0);
     CHECK(test_execution_failure_still_publishes_completion() == 0);
     CHECK(test_deinit_refuses_pending_work_and_completion() == 0);
-    CHECK(test_cancellation_contract_or_explicit_not_supported() == 0);
+    CHECK(test_stop_submission_cancels_queued_motion() == 0);
+    CHECK(test_stop_all_submission_cancels_all_queued_motion() == 0);
+    CHECK(test_cancel_while_executing_returns_busy_and_safety_wins() == 0);
+    CHECK(test_completion_capacity_shortage_does_not_drop_jobs() == 0);
     puts("host motor async port tests passed");
     return 0;
 }

@@ -48,6 +48,15 @@ struct host_motor_async_port {
     bool executing;
     bool pending_completion_valid;
 
+    /*
+     * 安全 Job 在当前 Modbus 事务期间到达时，先记录一个延迟取消请求。
+     * MotorControlTask 完成当前事务后，必须在取下一笔普通 Job 之前应用
+     * 该请求，避免停止已排队但尚未执行的运动。
+     */
+    bool pending_cancel_valid;
+    enum host_motor_job_cancel_reason pending_cancel_reason;
+    struct host_motor_worker_cancel_filter pending_cancel_filter;
+
     QueueHandle_t normal_queue;
     QueueHandle_t safety_queue;
     QueueHandle_t completion_queue;
