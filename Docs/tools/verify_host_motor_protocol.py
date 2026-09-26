@@ -218,11 +218,17 @@ def validate_response_shape(frame) -> None:
         elif len(payload) != 2:
             fail(f"line {line_no}: failed device-info response must contain result only")
     elif command == 0x31:
-        if len(payload) != 8:
-            fail(f"line {line_no}: STOP_ALL response must contain four u16 results")
+        if result == RESULT_COMMAND_CANCELLED:
+            if len(payload) != 2:
+                fail(f"line {line_no}: cancelled STOP_ALL response must contain result only")
+        elif len(payload) != 8:
+            fail(f"line {line_no}: executed STOP_ALL response must contain four u16 results")
     elif command == 0x40:
-        if len(payload) != 40:
-            fail(f"line {line_no}: GET_STATUS response payload must be 40 bytes")
+        if result == 0:
+            if len(payload) != 40:
+                fail(f"line {line_no}: successful GET_STATUS response payload must be 40 bytes")
+        elif len(payload) != 2:
+            fail(f"line {line_no}: failed or cancelled GET_STATUS response must contain result only")
     elif command in (0x50, 0x51):
         if result == 0:
             if len(payload) != 3:
@@ -325,7 +331,8 @@ def validate_pairs(frames) -> None:
 
 
 def validate_status_payload_examples(frames) -> None:
-    # 所有状态响应/上报均应具有同一个 40 字节布局。
+    # 成功的 GET_STATUS 与所有 type=82 上报使用同一 40 字节状态布局。
+    # 失败/取消的普通 GET_STATUS 响应只有 result:u16，不带状态字段。
     status_frames = [
         frame for frame in frames if frame["command"] == 0x40 and frame["type"] in (0x81, 0x82)
     ]
@@ -333,8 +340,12 @@ def validate_status_payload_examples(frames) -> None:
         fail("missing status response/report examples")
     for frame in status_frames:
         payload = frame["packet"][10:-2]
+        if frame["type"] == 0x81 and u16(payload[:2]) != 0:
+            if len(payload) != 2:
+                fail(f"line {frame['line']}: failed GET_STATUS must contain result only")
+            continue
         if len(payload) != 40:
-            fail(f"line {frame['line']}: status payload is not 40 bytes")
+            fail(f"line {frame['line']}: successful status payload is not 40 bytes")
         if len(payload[8:12]) != 4 or len(payload[12:20]) != 8:
             fail(f"line {frame['line']}: status field offsets are inconsistent")
 
