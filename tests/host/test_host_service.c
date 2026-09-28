@@ -399,6 +399,12 @@ static int expect_no_tx(struct host_service *service)
     return pop_frame(service, &frame) == HOST_TRANSPORT_ERR_TX_EMPTY ? 0 : 1;
 }
 
+static void disable_periodic_status(struct host_service *service)
+{
+    service->status_period_ms = UINT32_MAX;
+    service->next_status_ms = UINT32_C(1000000);
+}
+
 static int drain_status_frames(struct host_service *service,
                                unsigned expected_count)
 {
@@ -886,6 +892,321 @@ static int deferred_port_inject_synthetic(
     return HOST_MOTOR_PORT_OK;
 }
 
+static int test_rx_event_budget_preserves_excess_events(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct host_service_test_fixture fixture = {0};
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+    unsigned index;
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "rx-budget-axis-1") == MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(host_service_test_fixture_init(&fixture, &service, axes, 0U) ==
+          HOST_SERVICE_OK);
+    disable_periodic_status(&service);
+
+    CHECK(queue_request_payload_at(&service, 1U,
+                                   HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
+                                   NULL, 0U, 0U) == HOST_SERVICE_OK);
+    for (index = 0U; index < 5U; ++index) {
+        CHECK(queue_request_payload_at(
+                  &service, (uint16_t)(10U + index),
+                  HOST_PROTOCOL_CMD_ENABLE, 1U, NULL, 0U, 0U) ==
+              HOST_SERVICE_OK);
+    }
+    CHECK(service.transport.rx_count == 6U);
+
+    CHECK(host_service_process(&service, 0U) == HOST_SERVICE_OK);
+    CHECK(service.transport.rx_count == 2U);
+    CHECK(axis1.enable_calls == 3U);
+    CHECK(expect_response(&service, 10U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_response(&service, 11U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_response(&service, 12U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(host_service_process(&service, 1U) == HOST_SERVICE_OK);
+    CHECK(service.transport.rx_count == 0U);
+    CHECK(axis1.enable_calls == 5U);
+    CHECK(expect_response(&service, 13U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_response(&service, 14U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(host_service_test_fixture_deinit(&fixture) == 0);
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int enqueue_full_priority_response_queue(struct host_service *service)
+{
+    unsigned index;
+
+    for (index = 0U; index < HOST_TRANSPORT_TX_PRIORITY_CAPACITY; ++index) {
+        struct host_protocol_frame frame;
+
+        host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE,
+                                 (uint16_t)(UINT16_C(0x7000) + index),
+                                 HOST_PROTOCOL_CMD_ENABLE, 1U);
+        frame.payload_length = 2U;
+        frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_OK & 0xFFU);
+        frame.payload[1] =
+            (uint8_t)((HOST_PROTOCOL_RESULT_OK >> 8U) & 0xFFU);
+        if (host_transport_enqueue_tx_frame(
+                &service->transport, &frame,
+                HOST_TRANSPORT_TX_PRIORITY_RESPONSE) != HOST_TRANSPORT_OK) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int prepare_full_response_capacity(
+    struct host_service *service,
+    struct deferred_port_fixture *port_fixture,
+    struct motor_base *const axes[HOST_DISPATCH_AXIS_COUNT])
+{
+    struct host_transport_queue_status queue_status;
+
+    deferred_port_init(port_fixture, axes);
+    CHECK(host_service_init(service, axes, &port_fixture->port, 0U) ==
+          HOST_SERVICE_OK);
+    disable_periodic_status(service);
+    CHECK(enqueue_full_priority_response_queue(service) == 0);
+
+    /* Fill one pending FIFO slot with a completed response while TX is full. */
+    CHECK(feed_request(service, 1U, HOST_PROTOCOL_CMD_HEARTBEAT, 0U, 0U) ==
+          HOST_SERVICE_OK);
+    CHECK(queue_request_payload_at(service, 10U, HOST_PROTOCOL_CMD_ENABLE,
+                                   1U, NULL, 0U, 0U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(service, 0U) == HOST_SERVICE_OK);
+    CHECK(service->pending_command_valid);
+    CHECK(port_fixture->pending_job_valid);
+    CHECK(port_fixture->last_job.sequence == 10U);
+
+    CHECK(deferred_port_inject_synthetic(port_fixture) == HOST_MOTOR_PORT_OK);
+    CHECK(host_service_process(service, 1U) == HOST_SERVICE_OK);
+    CHECK(!service->pending_command_valid);
+    CHECK(service->pending_response_count == 1U);
+
+    /* Reserve the last response slot with an outstanding command Job. */
+    CHECK(queue_request_payload_at(service, 11U, HOST_PROTOCOL_CMD_ENABLE,
+                                   1U, NULL, 0U, 2U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(service, 2U) == HOST_SERVICE_OK);
+    CHECK(service->pending_command_valid);
+    CHECK(service->pending_command.sequence == 11U);
+    CHECK(service->pending_response_count == 1U);
+    CHECK(port_fixture->pending_job_valid);
+    CHECK(port_fixture->last_job.sequence == 11U);
+    CHECK(host_transport_get_queue_status(&service->transport,
+                                         &queue_status) == HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_priority_count ==
+          HOST_TRANSPORT_TX_PRIORITY_CAPACITY);
+    CHECK(queue_status.tx_priority_count + service->pending_response_count +
+              (service->pending_command_valid ? 1U : 0U) ==
+          HOST_TRANSPORT_TX_PRIORITY_CAPACITY +
+              HOST_SERVICE_PENDING_RESPONSE_CAPACITY);
+    return 0;
+}
+
+static int test_response_backpressure_preserves_fifo_head(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "response-backpressure-axis-1") ==
+          MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(prepare_full_response_capacity(&service, &port_fixture, axes) == 0);
+
+    CHECK(queue_request_payload_at(&service, 12U, HOST_PROTOCOL_CMD_ENABLE,
+                                   1U, NULL, 0U, 3U) == HOST_SERVICE_OK);
+    CHECK(queue_request_payload_at(&service, 13U,
+                                   HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
+                                   NULL, 0U, 3U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(&service, 3U) == HOST_SERVICE_OK);
+
+    /* The blocked response-required head also blocks the later heartbeat. */
+    CHECK(service.transport.rx_count == 2U);
+    CHECK(service.pending_command_valid);
+    CHECK(service.pending_command.sequence == 11U);
+    CHECK(port_fixture.last_job.sequence == 11U);
+    CHECK(service.pending_response_count == 1U);
+    CHECK(service.watchdog.last_heartbeat_ms == 0U);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_response_backpressure_consumes_only_fifo_heartbeat(void)
+{
+    struct fake_motor axis1;
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+
+    fake_freertos_reset();
+    CHECK(fake_motor_setup(&axis1, "response-backpressure-heartbeat-axis-1") ==
+          MOTOR_OK);
+    axes[0] = &axis1.base;
+    CHECK(prepare_full_response_capacity(&service, &port_fixture, axes) == 0);
+
+    CHECK(queue_request_payload_at(&service, 12U,
+                                   HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
+                                   NULL, 0U, 3U) == HOST_SERVICE_OK);
+    CHECK(queue_request_payload_at(&service, 13U, HOST_PROTOCOL_CMD_ENABLE,
+                                   1U, NULL, 0U, 3U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(&service, 3U) == HOST_SERVICE_OK);
+
+    /* A no-response heartbeat ahead of the blocked request may be consumed. */
+    CHECK(service.transport.rx_count == 1U);
+    CHECK(service.watchdog.last_heartbeat_ms == 3U);
+    CHECK(service.pending_command_valid);
+    CHECK(service.pending_command.sequence == 11U);
+    CHECK(port_fixture.last_job.sequence == 11U);
+    CHECK(service.pending_response_count == 1U);
+
+    CHECK(host_service_process(&service, 4U) == HOST_SERVICE_OK);
+    CHECK(service.transport.rx_count == 1U);
+    CHECK(service.watchdog.last_heartbeat_ms == 3U);
+
+    CHECK(fake_motor_cleanup(&axis1) == MOTOR_OK);
+    return 0;
+}
+
+static int test_watchdog_partial_stop_retries_once_per_failed_axis(void)
+{
+    struct host_service service = {0};
+    struct deferred_port_fixture port_fixture;
+    struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT] = {0};
+    uint8_t retry_axis2_mask = (uint8_t)(1U << 1U);
+    uint8_t axis;
+
+    fake_freertos_reset();
+    deferred_port_init(&port_fixture, axes);
+    CHECK(host_service_init(&service, axes, &port_fixture.port, 0U) ==
+          HOST_SERVICE_OK);
+    disable_periodic_status(&service);
+
+    CHECK(queue_request_payload_at(&service, 1U,
+                                   HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
+                                   NULL, 0U, 0U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(&service, 0U) == HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+
+    CHECK(host_service_process(&service, 500U) == HOST_SERVICE_OK);
+    CHECK(host_watchdog_is_latched(&service.watchdog));
+    CHECK(service.pending_watchdog_valid);
+    CHECK(port_fixture.pending_job_valid);
+    CHECK(port_fixture.last_job.operation == HOST_MOTOR_JOB_STOP_ALL);
+    CHECK(port_fixture.last_job.command == HOST_PROTOCOL_CMD_STOP_ALL);
+    CHECK(port_fixture.last_job.source ==
+          HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY);
+    CHECK(!port_fixture.last_job.response_required);
+
+    CHECK(deferred_port_inject_synthetic(&port_fixture) == HOST_MOTOR_PORT_OK);
+    port_fixture.completion.stop_results[0] = MOTOR_OK;
+    port_fixture.completion.stop_results[1] = MOTOR_ERR_IO;
+    port_fixture.completion.stop_results[2] = MOTOR_OK;
+    CHECK(host_service_process(&service, 500U) == HOST_SERVICE_OK);
+    CHECK(!service.pending_watchdog_valid);
+    CHECK(service.watchdog_stop_results[0] == MOTOR_OK);
+    CHECK(service.watchdog_stop_results[1] == MOTOR_ERR_IO);
+    CHECK(service.watchdog_stop_results[2] == MOTOR_OK);
+    CHECK(service.watchdog_stop_retry_mask == retry_axis2_mask);
+    CHECK(service.watchdog_stop_retry_after_ms ==
+          500U + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS);
+    for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        CHECK(service.watchdog_stop_attempts[axis] == 1U);
+    }
+
+    CHECK(host_service_process(
+              &service,
+              500U + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS - 1U) ==
+          HOST_SERVICE_OK);
+    CHECK(!service.pending_watchdog_valid);
+    CHECK(!port_fixture.pending_job_valid);
+    CHECK(service.watchdog_stop_attempts[1] == 1U);
+
+    CHECK(host_service_process(
+              &service,
+              500U + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS) ==
+          HOST_SERVICE_OK);
+    CHECK(service.pending_watchdog_valid);
+    CHECK(port_fixture.pending_job_valid);
+    CHECK(port_fixture.last_job.operation == HOST_MOTOR_JOB_STOP);
+    CHECK(port_fixture.last_job.command == HOST_PROTOCOL_CMD_STOP);
+    CHECK(port_fixture.last_job.axis == 2U);
+    CHECK(port_fixture.last_job.source ==
+          HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY);
+    CHECK(!port_fixture.last_job.response_required);
+    CHECK(service.watchdog_stop_attempts[0] == 1U);
+    CHECK(service.watchdog_stop_attempts[1] ==
+          HOST_SERVICE_WATCHDOG_STOP_MAX_ATTEMPTS);
+    CHECK(service.watchdog_stop_attempts[2] == 1U);
+
+    /* Single-axis retry completion is keyed by axis and motor_result, not
+     * STOP_ALL's per-axis result array or protocol_result. */
+    CHECK(deferred_port_inject_synthetic(&port_fixture) == HOST_MOTOR_PORT_OK);
+    port_fixture.completion.axis = 2U;
+    port_fixture.completion.motor_result = MOTOR_ERR_IO;
+    port_fixture.completion.protocol_result_valid = true;
+    port_fixture.completion.protocol_result = HOST_PROTOCOL_RESULT_OK;
+    port_fixture.completion.stop_results[0] = MOTOR_ERR_NOT_IMPLEMENTED;
+    port_fixture.completion.stop_results[1] = MOTOR_OK;
+    port_fixture.completion.stop_results[2] = MOTOR_ERR_NOT_IMPLEMENTED;
+    CHECK(host_service_process(
+              &service,
+              500U + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS) ==
+          HOST_SERVICE_OK);
+    CHECK(!service.pending_watchdog_valid);
+    CHECK(service.watchdog_stop_results[0] == MOTOR_OK);
+    CHECK(service.watchdog_stop_results[1] == MOTOR_ERR_IO);
+    CHECK(service.watchdog_stop_results[2] == MOTOR_OK);
+
+    CHECK(host_service_process(&service, 700U) == HOST_SERVICE_OK);
+    CHECK(!service.pending_watchdog_valid);
+    CHECK(!port_fixture.pending_job_valid);
+    CHECK(service.watchdog_stop_attempts[1] ==
+          HOST_SERVICE_WATCHDOG_STOP_MAX_ATTEMPTS);
+
+    CHECK(queue_request_payload_at(&service, 2U,
+                                   HOST_PROTOCOL_CMD_HEARTBEAT, 0U,
+                                   NULL, 0U, 701U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(&service, 701U) == HOST_SERVICE_OK);
+    CHECK(expect_no_tx(&service) == 0);
+    CHECK(service.watchdog.last_heartbeat_ms == 701U);
+
+    CHECK(queue_request_payload_at(&service, 3U,
+                                   HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
+                                   NULL, 0U, 702U) == HOST_SERVICE_OK);
+    CHECK(host_service_process(&service, 702U) == HOST_SERVICE_OK);
+    /* CLEAR_WATCHDOG is a Host-local state transition, not a motor Job. */
+    CHECK(!service.pending_command_valid);
+    CHECK(!port_fixture.pending_job_valid);
+    CHECK(expect_response(&service, 3U, HOST_PROTOCOL_CMD_CLEAR_WATCHDOG, 0U,
+                          HOST_PROTOCOL_RESULT_OK) == 0);
+
+    CHECK(host_watchdog_is_ready(&service.watchdog));
+    CHECK(!service.watchdog_stop_attempted);
+    CHECK(service.watchdog_stop_retry_mask == 0U);
+    CHECK(service.watchdog_stop_retry_after_ms == 0U);
+    for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        CHECK(service.watchdog_stop_attempts[axis] == 0U);
+        CHECK(service.watchdog_stop_results[axis] ==
+              MOTOR_ERR_NOT_INITIALIZED);
+    }
+    return 0;
+}
+
 static int test_deferred_command_waits_for_completion(void)
 {
     struct fake_motor axis1;
@@ -1049,6 +1370,10 @@ int main(void)
     CHECK(test_service_rejects_invalid_and_uninitialized_axes() == 0);
     CHECK(test_watchdog_safety_stop_is_per_axis_and_retriggerable() == 0);
     CHECK(test_watchdog_stop_does_not_enable_or_resume_motion() == 0);
+    CHECK(test_rx_event_budget_preserves_excess_events() == 0);
+    CHECK(test_response_backpressure_preserves_fifo_head() == 0);
+    CHECK(test_response_backpressure_consumes_only_fifo_heartbeat() == 0);
+    CHECK(test_watchdog_partial_stop_retries_once_per_failed_axis() == 0);
     CHECK(test_timely_queued_heartbeat_does_not_false_latch() == 0);
     CHECK(test_expired_lease_stops_before_queued_motion() == 0);
     CHECK(test_status_port_error_preserves_watchdog_snapshot() == 0);

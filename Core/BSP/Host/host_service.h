@@ -15,6 +15,11 @@ extern "C" {
 
 #define HOST_SERVICE_STATUS_PERIOD_MS UINT32_C(500)
 #define HOST_SERVICE_WATCHDOG_TIMEOUT_MS UINT32_C(500)
+#define HOST_SERVICE_RX_EVENT_BUDGET 4U
+/* One slot per concurrently outstanding response Job: normal + user safety. */
+#define HOST_SERVICE_PENDING_RESPONSE_CAPACITY 2U
+#define HOST_SERVICE_WATCHDOG_STOP_MAX_ATTEMPTS 2U
+#define HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS UINT32_C(100)
 
 #define HOST_SERVICE_OK 0
 #define HOST_SERVICE_STATUS_DROPPED 1
@@ -23,6 +28,7 @@ extern "C" {
 #define HOST_SERVICE_ERR_ALREADY_INITIALIZED (-3)
 #define HOST_SERVICE_ERR_PORT (-4)
 #define HOST_SERVICE_ERR_COMPLETION (-5)
+#define HOST_SERVICE_ERR_RESPONSE_FULL (-6)
 
 /*
  * Host service 是 USART1 协议任务使用的纯业务编排对象：
@@ -61,8 +67,28 @@ struct host_service {
     bool pending_status_valid[HOST_DISPATCH_AXIS_COUNT];
     struct host_motor_job pending_status[HOST_DISPATCH_AXIS_COUNT];
 
-    /* 看门狗锁存后的安全停机只执行一次；结果按轴保留供诊断和测试读取。 */
+    /*
+     * TX 高优先级队列满时暂存响应。容量 2 对应最多一个普通和一个
+     * 用户安全响应 Job；RX 准入同时计入 FIFO 占用和这两个未完成槽位，
+     * 因而每个已消费的响应请求始终有一个有界的最终响应位置。
+     */
+    struct host_protocol_frame pending_responses[
+        HOST_SERVICE_PENDING_RESPONSE_CAPACITY];
+    size_t pending_response_head;
+    size_t pending_response_tail;
+    size_t pending_response_count;
+
+    /*
+     * 首次 STOP_ALL 后仅重试失败轴；每轴最多两次（初次 + 一次重试）。
+     * 端口提交失败也消耗该轴一次尝试，唯一重试至少延迟 100 ms。
+     */
     bool watchdog_stop_attempted;
+    uint8_t watchdog_stop_attempts[HOST_DISPATCH_AXIS_COUNT];
+    uint8_t watchdog_stop_retry_mask;
+    uint32_t watchdog_stop_retry_after_ms;
+    /* Invalidate an old in-flight stop when CLEAR_WATCHDOG succeeds. */
+    uint32_t watchdog_generation;
+    uint32_t pending_watchdog_generation;
     int watchdog_stop_results[HOST_DISPATCH_AXIS_COUNT];
     int last_error;
 };
@@ -88,9 +114,10 @@ int host_service_feed_rx_at(
     uint32_t received_at_ms);
 
 /*
- * 在任务上下文中处理所有已经完成的请求，并在到期时生成三轴状态上报。
- * HEARTBEAT 不生成响应；普通响应进入高优先级发送队列，状态帧进入低
- * 优先级状态队列。函数不会等待 UART，也不会直接从 ISR 调用电机接口。
+ * 在任务上下文中处理最多 HOST_SERVICE_RX_EVENT_BUDGET 个 RX event，并在
+ * 到期时生成三轴状态上报。HEARTBEAT 不生成响应；普通响应进入高优先级
+ * 发送队列或有界 pending FIFO，状态帧进入低优先级状态队列。函数不会等待
+ * UART，也不会直接从 ISR 调用电机接口。
  */
 int host_service_process(struct host_service *service, uint32_t now_ms);
 

@@ -21,7 +21,10 @@ static void reset_watchdog_stop_results(struct host_service *service)
     }
 
     service->watchdog_stop_attempted = false;
+    service->watchdog_stop_retry_mask = 0U;
+    service->watchdog_stop_retry_after_ms = 0U;
     for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        service->watchdog_stop_attempts[axis] = 0U;
         service->watchdog_stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
     }
 }
@@ -44,13 +47,122 @@ static void remember_error(struct host_service *service, int error)
 static int enqueue_response(struct host_service *service,
                             const struct host_protocol_frame *response)
 {
-    enum host_transport_tx_priority priority =
-        command_is_safety(response->command)
-            ? HOST_TRANSPORT_TX_PRIORITY_SAFETY
-            : HOST_TRANSPORT_TX_PRIORITY_RESPONSE;
+    enum host_transport_tx_priority priority;
+    int ret;
 
-    return host_transport_enqueue_tx_frame(&service->transport, response,
-                                           priority);
+    if (service == NULL || response == NULL) {
+        return HOST_SERVICE_ERR_INVALID_ARGUMENT;
+    }
+
+    /* 旧响应必须先入 TX；不能让新响应越过 pending FIFO。 */
+    if (service->pending_response_count != 0U) {
+        if (service->pending_response_count >=
+            HOST_SERVICE_PENDING_RESPONSE_CAPACITY) {
+            return HOST_SERVICE_ERR_RESPONSE_FULL;
+        }
+        service->pending_responses[service->pending_response_tail] = *response;
+        service->pending_response_tail =
+            (service->pending_response_tail + 1U) %
+            HOST_SERVICE_PENDING_RESPONSE_CAPACITY;
+        ++service->pending_response_count;
+        return HOST_SERVICE_OK;
+    }
+
+    priority = command_is_safety(response->command)
+                   ? HOST_TRANSPORT_TX_PRIORITY_SAFETY
+                   : HOST_TRANSPORT_TX_PRIORITY_RESPONSE;
+    ret = host_transport_enqueue_tx_frame(&service->transport, response,
+                                          priority);
+    if (ret != HOST_TRANSPORT_ERR_TX_QUEUE_FULL) {
+        return ret;
+    }
+
+    if (service->pending_response_count >=
+        HOST_SERVICE_PENDING_RESPONSE_CAPACITY) {
+        return HOST_SERVICE_ERR_RESPONSE_FULL;
+    }
+    service->pending_responses[service->pending_response_tail] = *response;
+    service->pending_response_tail =
+        (service->pending_response_tail + 1U) %
+        HOST_SERVICE_PENDING_RESPONSE_CAPACITY;
+    ++service->pending_response_count;
+    return HOST_SERVICE_OK;
+}
+
+static int flush_pending_responses(struct host_service *service)
+{
+    if (service == NULL) {
+        return HOST_SERVICE_ERR_INVALID_ARGUMENT;
+    }
+
+    while (service->pending_response_count != 0U) {
+        const struct host_protocol_frame *response =
+            &service->pending_responses[service->pending_response_head];
+        enum host_transport_tx_priority priority =
+            command_is_safety(response->command)
+                ? HOST_TRANSPORT_TX_PRIORITY_SAFETY
+                : HOST_TRANSPORT_TX_PRIORITY_RESPONSE;
+        int ret = host_transport_enqueue_tx_frame(&service->transport,
+                                                  response, priority);
+
+        if (ret == HOST_TRANSPORT_ERR_TX_QUEUE_FULL) {
+            return HOST_SERVICE_OK;
+        }
+        if (ret != HOST_TRANSPORT_OK) {
+            return ret;
+        }
+
+        service->pending_response_head =
+            (service->pending_response_head + 1U) %
+            HOST_SERVICE_PENDING_RESPONSE_CAPACITY;
+        --service->pending_response_count;
+    }
+    return HOST_SERVICE_OK;
+}
+
+static int response_capacity_available(const struct host_service *service,
+                                       bool *available)
+{
+    struct host_transport_queue_status status;
+    size_t occupied;
+    const size_t capacity = HOST_TRANSPORT_TX_PRIORITY_CAPACITY +
+                            HOST_SERVICE_PENDING_RESPONSE_CAPACITY;
+    int ret;
+
+    if (service == NULL || available == NULL) {
+        return HOST_SERVICE_ERR_INVALID_ARGUMENT;
+    }
+    *available = false;
+    ret = host_transport_get_queue_status(&service->transport, &status);
+    if (ret != HOST_TRANSPORT_OK) {
+        return ret;
+    }
+
+    occupied = status.tx_priority_count + service->pending_response_count;
+    if (service->pending_command_valid) {
+        ++occupied;
+    }
+    if (service->pending_user_safety_valid) {
+        ++occupied;
+    }
+    *available = occupied < capacity;
+    return HOST_SERVICE_OK;
+}
+
+static bool rx_event_is_no_response_request(
+    const struct host_transport_rx_event *event)
+{
+    const struct host_protocol_frame *frame;
+
+    if (event == NULL) {
+        return false;
+    }
+    frame = &event->frame;
+    return host_protocol_validate_frame(frame) == HOST_PROTOCOL_OK &&
+           frame->type == HOST_PROTOCOL_TYPE_REQUEST &&
+           frame->command == HOST_PROTOCOL_CMD_HEARTBEAT &&
+           frame->axis == HOST_DISPATCH_BROADCAST_AXIS &&
+           frame->payload_length == 0U;
 }
 
 static uint16_t port_error_to_protocol_result(int port_error)
@@ -284,12 +396,13 @@ static int complete_command_completion(
         completion->protocol_result_valid &&
         completion->protocol_result == HOST_PROTOCOL_RESULT_OK &&
         !host_watchdog_is_latched(&service->watchdog)) {
+        ++service->watchdog_generation;
         reset_watchdog_stop_results(service);
     }
 
     if (*has_response) {
         ret = enqueue_response(service, response);
-        if (ret != HOST_TRANSPORT_OK) {
+        if (ret != HOST_SERVICE_OK) {
             return ret;
         }
     }
@@ -350,32 +463,64 @@ static int complete_status_completion(
 
 static int complete_watchdog_completion(
     struct host_service *service,
-    const struct host_motor_completion *completion)
+    const struct host_motor_completion *completion,
+    const struct host_motor_job *job,
+    uint32_t now_ms)
 {
     uint8_t axis;
     int first_error = HOST_SERVICE_OK;
 
-    if (service == NULL || completion == NULL) {
+    if (service == NULL || completion == NULL || job == NULL) {
         return HOST_SERVICE_ERR_INVALID_ARGUMENT;
     }
 
-    /* 收到匹配 Completion 才算保护动作已经实际尝试过。 */
-    service->watchdog_stop_attempted = true;
-    for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
-        service->watchdog_stop_results[axis] = completion->stop_results[axis];
-        if (completion->stop_results[axis] != MOTOR_OK &&
-            first_error == HOST_SERVICE_OK) {
-            first_error = completion->stop_results[axis];
-        }
+    /* CLEAR_WATCHDOG 可先于异步 STOP completion 完成。旧代次只回收槽位，
+     * 不得覆盖新一轮诊断结果，也不得安排过期的重试。 */
+    if (service->pending_watchdog_generation != service->watchdog_generation) {
+        return HOST_SERVICE_OK;
     }
+
+    if (job->operation == HOST_MOTOR_JOB_STOP_ALL) {
+        for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+            int result = completion->stop_results[axis];
+            uint8_t bit = (uint8_t)(1U << axis);
+
+            service->watchdog_stop_results[axis] = result;
+            if (service->watchdog_stop_attempts[axis] <
+                HOST_SERVICE_WATCHDOG_STOP_MAX_ATTEMPTS && result != MOTOR_OK) {
+                service->watchdog_stop_retry_mask |= bit;
+            } else {
+                service->watchdog_stop_retry_mask &= (uint8_t)~bit;
+            }
+            if (result != MOTOR_OK && first_error == HOST_SERVICE_OK) {
+                first_error = result;
+            }
+        }
+    } else if (job->operation == HOST_MOTOR_JOB_STOP &&
+               job->axis >= 1U && job->axis <= HOST_DISPATCH_AXIS_COUNT) {
+        axis = (uint8_t)(job->axis - 1U);
+        service->watchdog_stop_results[axis] = completion->motor_result;
+        if (completion->motor_result != MOTOR_OK) {
+            first_error = completion->motor_result;
+        }
+    } else {
+        return HOST_SERVICE_ERR_COMPLETION;
+    }
+
     if (completion->protocol_result_valid &&
         completion->protocol_result != HOST_PROTOCOL_RESULT_OK &&
         first_error == HOST_SERVICE_OK) {
-        first_error = HOST_SERVICE_ERR_PORT;
+        first_error = protocol_result_to_motor_result(
+            completion->protocol_result);
+    }
+
+    if (service->watchdog_stop_retry_mask != 0U) {
+        service->watchdog_stop_retry_after_ms =
+            now_ms + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS;
     }
 
     /* 看门狗保护是内部尽力而为动作：记录每轴失败，但不能让安全
-     * 保护的诊断结果阻断后续协议处理或让本轮服务失败。 */
+     * 保护的诊断结果阻断后续协议处理或其他轴处理。 */
     if (first_error != HOST_SERVICE_OK) {
         remember_error(service, first_error);
     }
@@ -384,6 +529,7 @@ static int complete_watchdog_completion(
 
 static int drain_completions(
     struct host_service *service,
+    uint32_t now_ms,
     int *first_error)
 {
     struct host_motor_completion completion;
@@ -429,7 +575,8 @@ static int drain_completions(
             ret = complete_status_completion(service, &completion);
             break;
         case PENDING_JOB_WATCHDOG:
-            ret = complete_watchdog_completion(service, &completion);
+            ret = complete_watchdog_completion(service, &completion, job,
+                                               now_ms);
             break;
         case PENDING_JOB_COMMAND:
         case PENDING_JOB_USER_SAFETY:
@@ -533,7 +680,53 @@ static int process_request(
  * 看门狗锁存后的保护动作通过内部 STOP_ALL Job 排入安全路径。只在收到
  * 匹配 Completion 后记录“已尝试”；端口提交失败时留待下一轮重试。
  */
-static int perform_watchdog_safety_stop(struct host_service *service)
+static void watchdog_stop_mark_port_failure(
+    struct host_service *service,
+    const struct host_motor_job *job,
+    int port_error,
+    uint32_t now_ms)
+{
+    uint16_t protocol_result;
+    int motor_result;
+    uint8_t axis;
+
+    if (service == NULL || job == NULL) {
+        return;
+    }
+
+    protocol_result = port_error_to_protocol_result(port_error);
+    motor_result = protocol_result_to_motor_result(protocol_result);
+    if (job->operation == HOST_MOTOR_JOB_STOP_ALL) {
+        service->watchdog_stop_attempted = true;
+        for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+            uint8_t bit = (uint8_t)(1U << axis);
+
+            service->watchdog_stop_results[axis] = motor_result;
+            if (service->watchdog_stop_attempts[axis] <
+                HOST_SERVICE_WATCHDOG_STOP_MAX_ATTEMPTS) {
+                service->watchdog_stop_retry_mask |= bit;
+            } else {
+                service->watchdog_stop_retry_mask &= (uint8_t)~bit;
+            }
+        }
+    } else if (job->operation == HOST_MOTOR_JOB_STOP &&
+               job->axis >= 1U && job->axis <= HOST_DISPATCH_AXIS_COUNT) {
+        axis = (uint8_t)(job->axis - 1U);
+        service->watchdog_stop_results[axis] = motor_result;
+        service->watchdog_stop_retry_mask &=
+            (uint8_t)~(uint8_t)(1U << axis);
+    }
+    service->watchdog_stop_retry_after_ms =
+        now_ms + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS;
+    remember_error(service, port_error);
+}
+
+/*
+ * 看门狗保护先提交一次 STOP_ALL；失败轴至多各补一次单轴 STOP，且尝试
+ * 间隔不小于 100 ms。端口拒绝提交也计入尝试次数，避免队列故障导致忙循环。
+ */
+static int perform_watchdog_safety_stop(struct host_service *service,
+                                        uint32_t now_ms)
 {
     struct host_motor_job job;
     int ret;
@@ -542,7 +735,6 @@ static int perform_watchdog_safety_stop(struct host_service *service)
         return HOST_SERVICE_ERR_INVALID_ARGUMENT;
     }
     if (!host_watchdog_is_latched(&service->watchdog) ||
-        service->watchdog_stop_attempted ||
         service->pending_watchdog_valid) {
         return HOST_SERVICE_OK;
     }
@@ -552,13 +744,67 @@ static int perform_watchdog_safety_stop(struct host_service *service)
     job.response_required = false;
     job.source = HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY;
     job.response_kind = HOST_MOTOR_JOB_RESPONSE_NONE;
-    job.operation = HOST_MOTOR_JOB_STOP_ALL;
-    job.command = HOST_PROTOCOL_CMD_STOP_ALL;
-    job.axis = HOST_DISPATCH_BROADCAST_AXIS;
+    job.command = HOST_PROTOCOL_CMD_STOP;
 
-    ret = submit_job_through_port(service, &job, &service->pending_watchdog,
-                                  &service->pending_watchdog_valid);
-    return ret == HOST_MOTOR_PORT_OK ? HOST_SERVICE_OK : ret;
+    if (!service->watchdog_stop_attempted) {
+        job.operation = HOST_MOTOR_JOB_STOP_ALL;
+        job.command = HOST_PROTOCOL_CMD_STOP_ALL;
+        job.axis = HOST_DISPATCH_BROADCAST_AXIS;
+
+        /* 计数在提交前推进：提交失败同样是一次真实保护尝试。 */
+        service->watchdog_stop_attempted = true;
+        for (uint8_t axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+            if (service->watchdog_stop_attempts[axis] < UINT8_MAX) {
+                ++service->watchdog_stop_attempts[axis];
+            }
+        }
+        ret = submit_job_through_port(service, &job,
+                                      &service->pending_watchdog,
+                                      &service->pending_watchdog_valid);
+        if (ret == HOST_MOTOR_PORT_OK) {
+            service->pending_watchdog_generation =
+                service->watchdog_generation;
+            return HOST_SERVICE_OK;
+        }
+
+        watchdog_stop_mark_port_failure(service, &job, ret, now_ms);
+        return ret;
+    }
+
+    if (service->watchdog_stop_retry_mask == 0U ||
+        !time_reached(now_ms, service->watchdog_stop_retry_after_ms)) {
+        return HOST_SERVICE_OK;
+    }
+
+    for (uint8_t axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+        uint8_t bit = (uint8_t)(1U << axis);
+
+        if ((service->watchdog_stop_retry_mask & bit) == 0U) {
+            continue;
+        }
+
+        job.operation = HOST_MOTOR_JOB_STOP;
+        job.axis = (uint8_t)(axis + 1U);
+        service->watchdog_stop_retry_mask &= (uint8_t)~bit;
+        if (service->watchdog_stop_attempts[axis] < UINT8_MAX) {
+            ++service->watchdog_stop_attempts[axis];
+        }
+        service->watchdog_stop_retry_after_ms =
+            now_ms + HOST_SERVICE_WATCHDOG_STOP_RETRY_DELAY_MS;
+        ret = submit_job_through_port(service, &job,
+                                      &service->pending_watchdog,
+                                      &service->pending_watchdog_valid);
+        if (ret == HOST_MOTOR_PORT_OK) {
+            service->pending_watchdog_generation =
+                service->watchdog_generation;
+            return HOST_SERVICE_OK;
+        }
+
+        watchdog_stop_mark_port_failure(service, &job, ret, now_ms);
+        return ret;
+    }
+
+    return HOST_SERVICE_OK;
 }
 
 static uint32_t rx_event_time(const struct host_transport_rx_event *event,
@@ -644,7 +890,7 @@ static void poll_watchdog_and_stop(struct host_service *service,
         }
     }
 
-    ret = perform_watchdog_safety_stop(service);
+    ret = perform_watchdog_safety_stop(service, now_ms);
     if (ret != HOST_SERVICE_OK) {
         /* 保护动作失败仅记录；不能阻断后续协议和其他轴处理。 */
         remember_error(service, ret);
@@ -809,7 +1055,7 @@ int host_service_publish_status(
         /* 同步端口在 submit 后立即产生 Completion；逐轴排空可以避免
          * 一个共享同步端口在状态轮询中被下一轴误判为 BUSY。异步端口
          * 没有立即结果时这里只是一次非阻塞 drain。 */
-        ret = drain_completions(service, &first_error);
+        ret = drain_completions(service, now_ms, &first_error);
         if (ret != HOST_SERVICE_OK &&
             ret != HOST_SERVICE_STATUS_DROPPED) {
             remember_error(service, ret);
@@ -826,6 +1072,7 @@ int host_service_publish_status(
 int host_service_process(struct host_service *service, uint32_t now_ms)
 {
     struct host_transport_rx_event event;
+    size_t processed_events = 0U;
     int first_error = HOST_SERVICE_OK;
     int ret;
 
@@ -836,10 +1083,23 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
         return HOST_SERVICE_ERR_NOT_INITIALIZED;
     }
 
+    ret = flush_pending_responses(service);
+    if (ret != HOST_SERVICE_OK) {
+        remember_error(service, ret);
+        first_error = ret;
+    }
+
     /* 先消费上一轮已完成的 Job；异步端口不会在这里等待。 */
-    ret = drain_completions(service, &first_error);
+    ret = drain_completions(service, now_ms, &first_error);
     if (ret != HOST_SERVICE_OK && ret != HOST_SERVICE_STATUS_DROPPED) {
         remember_error(service, ret);
+    }
+    ret = flush_pending_responses(service);
+    if (ret != HOST_SERVICE_OK) {
+        remember_error(service, ret);
+        if (first_error == HOST_SERVICE_OK) {
+            first_error = ret;
+        }
     }
 
     /*
@@ -850,14 +1110,21 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
     if (!has_timely_queued_heartbeat(service, now_ms)) {
         poll_watchdog_and_stop(service, now_ms, &first_error);
         /* 同步端口会在 submit 后立即完成保护 Job；异步端口留给后续轮询。 */
-        ret = drain_completions(service, &first_error);
+        ret = drain_completions(service, now_ms, &first_error);
         if (ret != HOST_SERVICE_OK && ret != HOST_SERVICE_STATUS_DROPPED) {
+            remember_error(service, ret);
+        }
+        ret = flush_pending_responses(service);
+        if (ret != HOST_SERVICE_OK) {
             remember_error(service, ret);
         }
     }
 
-    for (;;) {
-        ret = host_transport_pop_rx_event(&service->transport, &event);
+    while (processed_events < HOST_SERVICE_RX_EVENT_BUDGET) {
+        bool response_available = false;
+
+        /* 先检查队首，响应空间不足时保留原事件，避免消费后丢最终响应。 */
+        ret = host_transport_peek_rx_event(&service->transport, 0U, &event);
         if (ret == HOST_TRANSPORT_ERR_RX_EMPTY) {
             break;
         }
@@ -868,6 +1135,41 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
             }
             break;
         }
+
+        if (!rx_event_is_no_response_request(&event)) {
+            ret = response_capacity_available(service, &response_available);
+            if (ret != HOST_SERVICE_OK) {
+                remember_error(service, ret);
+                if (first_error == HOST_SERVICE_OK) {
+                    first_error = ret;
+                }
+                break;
+            }
+            if (!response_available) {
+                break;
+            }
+        }
+
+        ret = flush_pending_responses(service);
+        if (ret != HOST_SERVICE_OK) {
+            remember_error(service, ret);
+            if (first_error == HOST_SERVICE_OK) {
+                first_error = ret;
+            }
+            break;
+        }
+
+        ret = host_transport_pop_rx_event(&service->transport, &event);
+        if (ret != HOST_TRANSPORT_OK) {
+            if (ret != HOST_TRANSPORT_ERR_RX_EMPTY) {
+                remember_error(service, ret);
+                if (first_error == HOST_SERVICE_OK) {
+                    first_error = ret;
+                }
+            }
+            break;
+        }
+        ++processed_events;
 
         {
             const struct host_protocol_frame *request = &event.frame;
@@ -882,15 +1184,16 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
                 if (first_error == HOST_SERVICE_OK) {
                     first_error = ret;
                 }
-                continue;
             }
 
             /* 请求处理可能使看门狗进入锁存，补做一次内部安全 Job。 */
-            ret = perform_watchdog_safety_stop(service);
-            if (ret != HOST_SERVICE_OK) {
-                remember_error(service, ret);
-                if (first_error == HOST_SERVICE_OK) {
-                    first_error = ret;
+            {
+                int safety_ret = perform_watchdog_safety_stop(service, now_ms);
+                if (safety_ret != HOST_SERVICE_OK) {
+                    remember_error(service, safety_ret);
+                    if (first_error == HOST_SERVICE_OK) {
+                        first_error = safety_ret;
+                    }
                 }
             }
 
@@ -898,7 +1201,7 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
              * 防御性分支，兼容未来只准备不入队的实现。 */
             if (has_response) {
                 ret = enqueue_response(service, &response);
-                if (ret != HOST_TRANSPORT_OK) {
+                if (ret != HOST_SERVICE_OK) {
                     remember_error(service, ret);
                     if (first_error == HOST_SERVICE_OK) {
                         first_error = ret;
@@ -906,20 +1209,44 @@ int host_service_process(struct host_service *service, uint32_t now_ms)
                 }
             }
 
+            ret = flush_pending_responses(service);
+            if (ret != HOST_SERVICE_OK) {
+                remember_error(service, ret);
+                if (first_error == HOST_SERVICE_OK) {
+                    first_error = ret;
+                }
+            }
+
             /* 让同步端口的结果在下一条请求前完成匹配；异步端口只消费
              * 当前已经产生的 Completion。 */
-            ret = drain_completions(service, &first_error);
+            ret = drain_completions(service, now_ms, &first_error);
             if (ret != HOST_SERVICE_OK && ret != HOST_SERVICE_STATUS_DROPPED) {
+                remember_error(service, ret);
+            }
+            ret = flush_pending_responses(service);
+            if (ret != HOST_SERVICE_OK) {
                 remember_error(service, ret);
             }
         }
     }
 
-    /* Catch expiry even when the current service pass deferred its first poll. */
-    poll_watchdog_and_stop(service, now_ms, &first_error);
-    ret = drain_completions(service, &first_error);
+    /*
+     * RX 预算耗尽或响应背压时，如果队列中仍有按时到达的合法心跳，先让
+     * 下一轮按 FIFO 消费它；不能仅因本轮处理预算触顶而误锁存看门狗。
+     */
+    if (!has_timely_queued_heartbeat(service, now_ms)) {
+        poll_watchdog_and_stop(service, now_ms, &first_error);
+    }
+    ret = drain_completions(service, now_ms, &first_error);
     if (ret != HOST_SERVICE_OK && ret != HOST_SERVICE_STATUS_DROPPED) {
         remember_error(service, ret);
+    }
+    ret = flush_pending_responses(service);
+    if (ret != HOST_SERVICE_OK) {
+        remember_error(service, ret);
+        if (first_error == HOST_SERVICE_OK) {
+            first_error = ret;
+        }
     }
 
     if (time_reached(now_ms, service->next_status_ms)) {
