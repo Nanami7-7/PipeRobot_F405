@@ -39,6 +39,19 @@ static int modbus_bus_map_error(void)
 
     return MODBUS_BUS_ERR_IO;
 }
+/*
+ * 标准请求失败后清理 UART 接收残留，保证下一笔事务从干净的帧边界开始。
+ * flush 只是恢复接收状态，不能覆盖本次事务的 errno 或总线错误映射。
+ */
+static int modbus_bus_map_error_after_flush(modbus_t *ctx)
+{
+    int saved_errno = errno;
+    int ret = modbus_bus_map_error();
+
+    (void)modbus_flush(ctx);
+    errno = saved_errno;
+    return ret;
+}
 
 /* RTU 从站地址 0 是广播地址，但广播请求没有响应，不能用于本接口。 */
 static bool modbus_bus_valid_slave(uint8_t slave_id)
@@ -200,7 +213,7 @@ int modbus_bus_read_holding(struct modbus_bus *bus,
     ret = modbus_bus_select_slave(bus, slave_id);
     if (ret == MODBUS_BUS_OK &&
         modbus_read_registers(bus->ctx, (int)address, (int)count, data) < 0) {
-        ret = modbus_bus_map_error();
+        ret = modbus_bus_map_error_after_flush(bus->ctx);
     }
 
     modbus_bus_unlock(bus);
@@ -221,7 +234,7 @@ int modbus_bus_write_register(struct modbus_bus *bus,
     ret = modbus_bus_select_slave(bus, slave_id);
     if (ret == MODBUS_BUS_OK &&
         modbus_write_register(bus->ctx, (int)address, value) < 0) {
-        ret = modbus_bus_map_error();
+        ret = modbus_bus_map_error_after_flush(bus->ctx);
     }
 
     modbus_bus_unlock(bus);
@@ -248,7 +261,7 @@ int modbus_bus_write_registers(struct modbus_bus *bus,
     ret = modbus_bus_select_slave(bus, slave_id);
     if (ret == MODBUS_BUS_OK &&
         modbus_write_registers(bus->ctx, (int)address, (int)count, data) < 0) {
-        ret = modbus_bus_map_error();
+        ret = modbus_bus_map_error_after_flush(bus->ctx);
     }
 
     modbus_bus_unlock(bus);

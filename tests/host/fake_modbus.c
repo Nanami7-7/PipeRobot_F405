@@ -9,9 +9,18 @@ unsigned fake_modbus_freed;
 unsigned fake_modbus_closed;
 unsigned fake_modbus_set_slave_calls;
 unsigned fake_modbus_read_calls;
+unsigned fake_modbus_write_calls;
+unsigned fake_modbus_write_registers_calls;
+unsigned fake_modbus_flush_calls;
 unsigned fake_modbus_response_timeout_us;
 unsigned fake_modbus_byte_timeout_us;
 int fake_modbus_connect_fails;
+int fake_modbus_read_fail;
+int fake_modbus_write_fail;
+int fake_modbus_write_registers_fail;
+int fake_modbus_operation_errno;
+int fake_modbus_flush_fail;
+int fake_modbus_flush_errno;
 
 void fake_modbus_reset(void)
 {
@@ -20,9 +29,18 @@ void fake_modbus_reset(void)
     fake_modbus_closed = 0U;
     fake_modbus_set_slave_calls = 0U;
     fake_modbus_read_calls = 0U;
+    fake_modbus_write_calls = 0U;
+    fake_modbus_write_registers_calls = 0U;
+    fake_modbus_flush_calls = 0U;
     fake_modbus_response_timeout_us = 0U;
     fake_modbus_byte_timeout_us = 0U;
     fake_modbus_connect_fails = 0;
+    fake_modbus_read_fail = 0;
+    fake_modbus_write_fail = 0;
+    fake_modbus_write_registers_fail = 0;
+    fake_modbus_operation_errno = EIO;
+    fake_modbus_flush_fail = 0;
+    fake_modbus_flush_errno = EIO;
 }
 
 modbus_t *modbus_new_st_rtu(const char *device, int baud, char parity, int data_bits, int stop_bits)
@@ -59,13 +77,55 @@ int modbus_read_registers(modbus_t *ctx, int address, int count, uint16_t *data)
 {
     (void)address;
     if (ctx == NULL || count <= 0 || data == NULL) { errno = EINVAL; return -1; }
-    fake_modbus_read_calls++; data[0] = 0x1234U; return count;
+    fake_modbus_read_calls++;
+    if (fake_modbus_read_fail) {
+        errno = fake_modbus_operation_errno;
+        return -1;
+    }
+    data[0] = 0x1234U;
+    return count;
 }
 int modbus_write_register(modbus_t *ctx, int address, uint16_t value)
-{ (void)address; (void)value; return ctx != NULL ? 1 : -1; }
+{
+    (void)address;
+    (void)value;
+    if (ctx == NULL) { errno = EINVAL; return -1; }
+    fake_modbus_write_calls++;
+    if (fake_modbus_write_fail) {
+        errno = fake_modbus_operation_errno;
+        return -1;
+    }
+    return 1;
+}
 int modbus_write_registers(modbus_t *ctx, int address, int count, const uint16_t *data)
-{ (void)address; (void)count; (void)data; return ctx != NULL ? 1 : -1; }
+{
+    (void)address;
+    if (ctx == NULL || count <= 0 || data == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    fake_modbus_write_registers_calls++;
+    if (fake_modbus_write_registers_fail) {
+        errno = fake_modbus_operation_errno;
+        return -1;
+    }
+    return count;
+}
 int modbus_send_raw_request(modbus_t *ctx, const uint8_t *request, int length)
 { (void)request; return ctx != NULL ? length + 2 : -1; }
 int modbus_receive_confirmation_fixed(modbus_t *ctx, uint8_t *response, int expected_length, uint8_t expected_function)
 { (void)ctx; (void)response; (void)expected_length; (void)expected_function; errno = ETIMEDOUT; return -1; }
+
+int modbus_flush(modbus_t *ctx)
+{
+    if (ctx == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    fake_modbus_flush_calls++;
+    if (fake_modbus_flush_fail) {
+        errno = fake_modbus_flush_errno;
+        return -1;
+    }
+    return 0;
+}

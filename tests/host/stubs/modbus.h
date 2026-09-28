@@ -28,4 +28,5 @@ int modbus_write_register(modbus_t *ctx, int address, uint16_t value);
 int modbus_write_registers(modbus_t *ctx, int address, int count, const uint16_t *data);
 int modbus_send_raw_request(modbus_t *ctx, const uint8_t *request, int length);
 int modbus_receive_confirmation_fixed(modbus_t *ctx, uint8_t *response, int expected_length, uint8_t expected_function);
+int modbus_flush(modbus_t *ctx);
 #endif
