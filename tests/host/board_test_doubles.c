@@ -6,12 +6,26 @@
 #include "motor_stepper.h"
 #include "test_support.h"
 
+#define BOARD_TEST_CLEANUP_CAPACITY 5U
+
 const char *board_test_fail_name;
-char board_test_cleanup_order[3][24];
+char board_test_cleanup_order[BOARD_TEST_CLEANUP_CAPACITY][24];
 unsigned board_test_cleanup_count;
 unsigned board_test_bus_deinit_count;
+unsigned board_test_rs485_deinit_count;
 int board_test_rs485_init_result;
 int board_test_modbus_init_result;
+
+static void board_test_record_cleanup(const char *name)
+{
+    if (board_test_cleanup_count < BOARD_TEST_CLEANUP_CAPACITY) {
+        (void)strncpy(board_test_cleanup_order[board_test_cleanup_count],
+                      name, sizeof(board_test_cleanup_order[0]) - 1U);
+        board_test_cleanup_order[board_test_cleanup_count]
+            [sizeof(board_test_cleanup_order[0]) - 1U] = '\0';
+        board_test_cleanup_count++;
+    }
+}
 
 static int board_fake_driver_init(struct motor_base *base)
 {
@@ -21,11 +35,7 @@ static int board_fake_driver_init(struct motor_base *base)
 
 static int board_fake_driver_deinit(struct motor_base *base)
 {
-    if (board_test_cleanup_count < 3U) {
-        (void)strncpy(board_test_cleanup_order[board_test_cleanup_count],
-                      base->name, sizeof(board_test_cleanup_order[0]) - 1U);
-        board_test_cleanup_count++;
-    }
+    board_test_record_cleanup(base->name);
     return MOTOR_OK;
 }
 
@@ -41,6 +51,7 @@ void board_test_reset(void)
     memset(board_test_cleanup_order, 0, sizeof(board_test_cleanup_order));
     board_test_cleanup_count = 0U;
     board_test_bus_deinit_count = 0U;
+    board_test_rs485_deinit_count = 0U;
     board_test_rs485_init_result = BSP_RS485_OK;
     board_test_modbus_init_result = MODBUS_BUS_OK;
 }
@@ -49,6 +60,13 @@ int BSP_Rs485_Init(uint32_t baudrate, char parity, uint8_t data_bits, uint8_t st
 {
     (void)baudrate; (void)parity; (void)data_bits; (void)stop_bits;
     return board_test_rs485_init_result;
+}
+
+int BSP_Rs485_DeInit(void)
+{
+    board_test_rs485_deinit_count++;
+    board_test_record_cleanup("rs485");
+    return BSP_RS485_OK;
 }
 
 int modbus_bus_init(struct modbus_bus *bus, const char *device, int baudrate,
@@ -66,6 +84,7 @@ int modbus_bus_init(struct modbus_bus *bus, const char *device, int baudrate,
 int modbus_bus_deinit(struct modbus_bus *bus)
 {
     board_test_bus_deinit_count++;
+    board_test_record_cleanup("bus");
     bus->initialized = false;
     return MODBUS_BUS_OK;
 }

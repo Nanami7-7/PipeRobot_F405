@@ -1,4 +1,5 @@
 #include "host_transport_stm32.h"
+#include "bsp_rs485_stm32.h"
 
 #include <string.h>
 
@@ -400,9 +401,14 @@ void host_transport_stm32_on_uart_error(
     adapter->rx_restart_pending = 1U;
 }
 
-/* HAL 弱回调的唯一工程实现；其他 UART 直接忽略。 */
+/* HAL 弱回调的唯一工程实现；按 UART 实例路由到对应传输层。 */
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
+    if (huart != NULL && huart->Instance == USART3) {
+        BSP_Rs485_OnRxEvent(huart, Size, HAL_UARTEx_GetRxEventType(huart));
+        return;
+    }
+
     if (s_active_adapter == NULL || huart != s_active_adapter->uart) {
         return;
     }
@@ -422,6 +428,11 @@ void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    if (huart != NULL && huart->Instance == USART3) {
+        BSP_Rs485_OnUartError(huart);
+        return;
+    }
+
     if (s_active_adapter != NULL && huart == s_active_adapter->uart) {
         host_transport_stm32_on_uart_error(s_active_adapter);
     }

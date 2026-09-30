@@ -24,6 +24,7 @@ static struct motor_stepper s_motor_stepper_1;
 static struct motor_stepper s_motor_stepper_2;
 static struct motor_era s_motor_era;
 static bool s_bus_initialized;
+static bool s_rs485_initialized;
 /* 标记对象已构造，而非仅表示驱动已启动；构造后启动失败也必须回滚。 */
 static bool s_stepper_1_constructed;
 static bool s_stepper_2_constructed;
@@ -110,6 +111,15 @@ static int motors_cleanup(void)
         if (ret == MODBUS_BUS_OK) s_bus_initialized = false;
         else if (first_error == MOTOR_OK) first_error = motors_map_bus_error(ret);
     }
+
+    /* RS485 必须最后释放：Modbus 总线和全部电机都不再引用 USART3。 */
+    if (s_rs485_initialized && !s_bus_initialized &&
+        !s_era_constructed && !s_stepper_2_constructed &&
+        !s_stepper_1_constructed) {
+        ret = BSP_Rs485_DeInit();
+        if (ret == BSP_RS485_OK) s_rs485_initialized = false;
+        else if (first_error == MOTOR_OK) first_error = MOTOR_ERR_IO;
+    }
     return first_error;
 }
 
@@ -162,9 +172,12 @@ int motors_board_init(void)
                          BSP_RS485_MODBUS_DATA_BITS,
                          BSP_RS485_MODBUS_STOP_BITS);
     if (ret != BSP_RS485_OK) {
+        /* Init 可能已经创建了部分 RTOS/DMA 资源，失败也要尽力回滚。 */
+        (void)BSP_Rs485_DeInit();
         ret = (ret == BSP_RS485_ERR_INVALID) ? MOTOR_ERR_INVALID : MOTOR_ERR_IO;
         return motors_rollback(ret);
     }
+    s_rs485_initialized = true;
 
     /* 三个从站共用 UART3/RS485；所有设备使用同一波特率和帧格式。 */
     ret = modbus_bus_init(&s_modbus_bus, BSP_RS485_DEVICE_NAME,
