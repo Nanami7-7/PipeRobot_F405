@@ -40,6 +40,7 @@ extern UART_HandleTypeDef huart1;
 
 extern DMA_HandleTypeDef hdma_usart1_rx;
 extern DMA_HandleTypeDef hdma_usart1_tx;
+extern DMA_HandleTypeDef hdma_usart3_rx;
 
 extern UART_HandleTypeDef huart3;
 
@@ -61,4 +62,5 @@ void MX_USART3_UART_Init(void);
 #endif
 
 #endif /* __USART_H__ */
+
 
