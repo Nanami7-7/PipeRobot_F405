@@ -47,6 +47,7 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Board support and protocol adapter sources
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485/bsp_rs485.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/RS485/rs485_rx_ring.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/uart_device_rs485.c
     ${CMAKE_CURRENT_SOURCE_DIR}/Core/BSP/Modbus/modbus_bus.c

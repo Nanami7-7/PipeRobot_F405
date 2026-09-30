@@ -17,6 +17,13 @@ target_include_directories(test_motor_lifecycle BEFORE PRIVATE
     "${REPO_ROOT}/Core/BSP/Motor")
 add_test(NAME motor_lifecycle COMMAND test_motor_lifecycle)
 
+add_executable(test_rs485_rx_ring
+    test_rs485_rx_ring.c
+    "${REPO_ROOT}/Core/BSP/RS485/rs485_rx_ring.c")
+target_include_directories(test_rs485_rx_ring BEFORE PRIVATE
+    "${REPO_ROOT}/Core/BSP/RS485")
+add_test(NAME rs485_rx_ring COMMAND test_rs485_rx_ring)
+
 add_executable(test_board_rollback
     test_board_rollback.c
     board_test_doubles.c
