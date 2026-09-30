@@ -416,7 +416,12 @@ void HAL_UART_MspDeInit(UART_HandleTypeDef* uartHandle)
     */
     HAL_GPIO_DeInit(GPIOB, GPIO_PIN_10|GPIO_PIN_11);
 
-    HAL_DMA_DeInit(uartHandle->hdmarx);
+    /* 部分初始化失败时 DMA 句柄可能尚未配置完成。 */
+    if (uartHandle->hdmarx != NULL &&
+        uartHandle->hdmarx->Instance != NULL)
+    {
+      HAL_DMA_DeInit(uartHandle->hdmarx);
+    }
     HAL_NVIC_DisableIRQ(DMA1_Stream1_IRQn);
 
     /* USART3 interrupt Deinit */

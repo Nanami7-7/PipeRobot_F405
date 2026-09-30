@@ -19,6 +19,7 @@
 /* USART3 RX 使用循环 DMA；实际事务仍由 libmodbus 同步完成。 */
 #define BSP_RS485_RX_DMA_BUFFER_SIZE 512U
 #define BSP_RS485_RX_RING_SIZE       1024U
+#define BSP_RS485_DMA_STOP_TIMEOUT_MS 10U
 
 /*
  * 19200 波特率下的 Modbus RTU 接收时序。响应超时覆盖整帧等待，
