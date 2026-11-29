@@ -86,6 +86,8 @@ build_flash.ps1
 
 # ===== CLI 工具链（本地工作流，不入库） =====
 tests/serial_protocol_assistant/
+tools/launch_hardware_acceptance_gui.ps1
+tools/launch_pipe_robot_mcp.ps1
 
 # 注：tools/pipe_robot_serial_assistant/ 作为上位机参考实现已入库
 
