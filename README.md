@@ -281,7 +281,44 @@ qc
 
 判断烧录成功看输出里的 `O.K.`，且没有 `Error occurred` / `Failed to`。
 
-### 6.3 运行单元测试
+### 6.3 固件模式自检
+
+三个编译期开关决定固件行为，全部由预设固定，**不需要手工传 `-D`**：
+
+| 开关 | Debug | Release | Product | Bench | Demo |
+|---|---|---|---|---|---|
+| `DEMO_AXIS_SEQUENCE` | OFF | OFF | OFF | OFF | **ON** |
+| `BENCH_SKIP_MOTION_JOURNAL` | OFF | OFF | OFF | **ON** | **ON** |
+| `CMAKE_BUILD_TYPE` | Debug | Release | Release | Debug | Debug |
+
+- `DEMO_AXIS_SEQUENCE=ON` 把演示任务编进固件，**上电自动跑三轴序列**；`OFF` 则上电静默，只等上位机命令。
+- `BENCH_SKIP_MOTION_JOURNAL=ON` 跳过 W25Q64 运动日志，W25Q64 有坏块时使用。
+
+**缓存不会污染**：`cmake --preset <名>` 会覆盖 `build/<名>/CMakeCache.txt` 里的历史值。实测把 `build/Debug` 手工改成 `ON` 后再 configure，会被纠正回 `OFF`，**不需要 `--fresh`**。每个预设使用独立的 `build/<预设名>/` 目录，切换模式互不影响。
+
+configure 结束时会打印当前模式，这是最直接的确认：
+
+```text
+-- DEMO_AXIS_SEQUENCE=OFF -> 实际使用模式：上电静默，只执行上位机命令
+```
+
+烧录前确认两件事：
+
+1. 最近一次 configure 的输出是 `DEMO_AXIS_SEQUENCE=OFF`（要跑演示才用 `Demo` 预设）；
+2. elf 是刚编译的，不是上一次留下的：
+
+```powershell
+Get-Item build\Debug\PipeRobot_F405RGT6.elf | Select-Object LastWriteTime
+```
+
+可选：直接检查固件里有没有演示代码。
+
+```powershell
+arm-none-eabi-nm build\Demo\PipeRobot_F405RGT6.elf  | findstr /i demo   # 有输出
+arm-none-eabi-nm build\Debug\PipeRobot_F405RGT6.elf | findstr /i demo   # 无输出
+```
+
+### 6.4 运行单元测试
 
 ```powershell
 cmake -S tests/host -B tests/host/build -G Ninja
@@ -291,7 +328,7 @@ ctest --test-dir tests/host/build --output-on-failure
 
 35 套用例覆盖：电机生命周期、Board 初始化回滚、Modbus 总线、PMC006B6 参数策略、YZ-AIM 协议与停止语义、主机协议帧与黄金帧、传输层、状态上报、看门狗、Job/Worker/Executor、Host Service、`dc_motor` 换向状态机、`vehicle_drive` 斜坡与 guard、`board_pwm_controls` 方向互锁、`aux_io`、诊断与存储。
 
-### 6.4 协议一致性检查
+### 6.5 协议一致性检查
 
 ```powershell
 python Docs/tools/verify_host_protocol_golden_frames.py
