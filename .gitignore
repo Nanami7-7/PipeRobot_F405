@@ -59,17 +59,16 @@ Desktop.ini
 # ===== 大体积参考资料（144MB 供应商安装包，超出 GitHub 单文件限制） =====
 Docs/管道小车电气资料/
 
-# ===== W25Q64 厂商资料：只保留数据手册/原理图，排除测试工程与压缩包 =====
-Docs/W25Q64/*.zip
-Docs/W25Q64/*.rar
-Docs/W25Q64/测试程序/
-Docs/W25Q64/**/*.o
-Docs/W25Q64/**/*.d
-Docs/W25Q64/**/*.crf
-Docs/W25Q64/**/*.dep
-Docs/W25Q64/**/*.axf
-Docs/W25Q64/**/*.lst
-Docs/W25Q64/**/*.map
+# ===== Docs 只保留协议规范与校验脚本，其余为本地资料 =====
+Docs/W25Q64/
+Docs/实施/
+Docs/测试/
+Docs/执行蓝图.md
+Docs/方向文档.md
+Docs/演示模式*.md
+Docs/历史决策与踩坑记录.md
+Docs/工程总览与状态总结.md
+Docs/motor-modbus-architecture.md
 
 # ===== 与项目无关的孤立文件 =====
 pelican_bicycle_animation.html

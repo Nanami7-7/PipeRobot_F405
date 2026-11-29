@@ -366,11 +366,10 @@ python Docs/tools/verify_host_motor_protocol.py
 | `Docs/上位机协议/主机控制与诊断协议.md` | V1 协议冻结版，字段与状态机 |
 | `Docs/上位机协议/pipe_robot_protocol.json` | 机器可读定义（29 命令 + 9 被动帧） |
 | `Docs/上位机设计.md` | 完整字段表与黄金帧 |
-| `Docs/工程总览与状态总结.md` | 工程现状索引 |
 | `Docs/motor_modbus_architecture.md` | 电机与 Modbus 分层设计 |
-| `Docs/实施/` | 硬件基线、软件冻结验收、诊断闭环验收标准 |
-| `Docs/历史决策与踩坑记录.md` | 关键决策与实际踩过的坑 |
-| `Docs/测试/` | CLI 操作指南、硬件验收向导说明 |
+| `Docs/tools/` | 三个协议一致性校验脚本 |
+
+> 厂商手册（步进/伺服电机、W25Q64 数据表）、硬件资料、实施与验收记录属于本地开发资料，未纳入仓库。
 
 ---
 
