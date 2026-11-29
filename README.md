@@ -209,9 +209,22 @@ Core/BSP/Diagnostics/ 故障事件、诊断快照、重启诊断
 Core/BSP/Storage/    W25Q64 NOR 与诊断历史存储
 Core/BSP/Watchdog/   通信看门狗、IWDG、复位捕获
 Middlewares/         FreeRTOS 与 libmodbus
+tools/pipe_robot_serial_assistant/  上位机参考实现（PySide6 串口监视器）
 tests/host/          35 套主机侧 C 单元测试
 Docs/                协议、验收标准、执行蓝图、硬件资料
 ```
+
+上位机目录说明：
+
+| 文件 | 作用 |
+|---|---|
+| `app/serial_console.py` | 主界面：状态表、命令列表、通讯记录、状态灯 |
+| `app/protocol_core.py` | 帧编解码、CRC、变量替换 |
+| `app/pipe_robot_protocol.json` | 协议定义（与 `Docs/上位机协议/` 同一份内容） |
+| `app/themes.py`、`app/i18n_extra.py` | 主题与中英文文案 |
+| `launch.ps1` | 首次运行自动建 venv 并安装 PySide6 + pyserial |
+
+这份代码是日常调试用同一套，可直接读取本工程协议、无需改动。
 
 ---
 
