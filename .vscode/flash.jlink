@@ -1,4 +1,0 @@
-loadfile "D:/cubemx project/PipeRobot_F405RGT6/build/Debug/PipeRobot_F405RGT6.elf"
-r
-g
-q

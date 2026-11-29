@@ -80,6 +80,7 @@ build_flash.bat
 build_flash.ps1
 启动串口协议监视器.bat
 启动硬件验收向导.bat
+.vscode/
 
 # ===== AI 工作目录（仅本地，不入库） =====
 .workbuddy/
