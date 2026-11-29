@@ -243,21 +243,28 @@ Docs/                协议、验收标准、执行蓝图、硬件资料
 
 ### 6.2 构建固件
 
+台架调试用 `Bench`（W25Q64 有坏块时也能正常跑运动）：
+
 ```powershell
-cmake --preset Debug
-cmake --build --preset Debug --parallel 8
+cmake --preset Bench
+cmake --build --preset Bench --parallel 8
 ```
 
-产品位于 `build/Debug/PipeRobot_F405RGT6.elf`（同时生成 `.bin` / `.hex`）。
+产品位于 `build/Bench/PipeRobot_F405RGT6.elf`（同时生成 `.bin` / `.hex`）。
 
-可选预设（把上面两行里的 `Debug` 换掉即可）：
+> **为什么不默认用 `Debug`**：`Debug` / `Release` / `Product` 都开启运动日志——运动命令会**先写 W25Q64 成功后才执行**，写入失败就返回 `0x0013 STORAGE`，运动不会发生。台架板 W25Q64 的 slot5 存在坏单元，用它时日志提交大概率失败，运动命令随之被拒。`Bench` 跳过日志，只验证运动本身。W25Q64 修好后再切回 `Product`。
 
-| 预设 | 行为 |
-|---|---|
-| `Release` | 发布构建，`-Os` 优化 |
-| `Product` | 生产固件，静默上电，启用运动日志落盘 |
-| `Bench` | 台架调试，跳过运动日志（W25Q64 有坏块时用） |
-| `Demo` | 上电自动跑演示序列，**默认不启用** |
+### 6.3 预设选择
+
+| 预设 | 编译 | 演示序列 | 运动日志 | 适用场景 |
+|---|---|---|---|---|
+| `Bench` | Debug | 关 | **跳过** | 台架调试，W25Q64 有坏块 |
+| `Debug` | Debug | 关 | 开 | 台架调试，W25Q64 正常，需要符号 |
+| `Release` | Release | 关 | 开 | 发布构建 |
+| `Product` | Release | 关 | 开 | 现场部署 |
+| `Demo` | Debug | **开** | 跳过 | 上电自动跑三轴序列 |
+
+切换预设只需改命令里的名字，例如 `cmake --preset Product`。
 
 烧录用 J-Link Commander 脚本（`flash.jlink`）：
 
@@ -267,7 +274,7 @@ speed 1000
 device STM32F405RG
 connect
 h
-loadfile build/Debug/PipeRobot_F405RGT6.elf
+loadfile build/Bench/PipeRobot_F405RGT6.elf
 r
 g
 qc
@@ -281,18 +288,9 @@ qc
 
 判断烧录成功看输出里的 `O.K.`，且没有 `Error occurred` / `Failed to`。
 
-### 6.3 固件模式自检
+### 6.4 烧录前自检
 
-三个编译期开关决定固件行为，全部由预设固定，**不需要手工传 `-D`**：
-
-| 开关 | Debug | Release | Product | Bench | Demo |
-|---|---|---|---|---|---|
-| `DEMO_AXIS_SEQUENCE` | OFF | OFF | OFF | OFF | **ON** |
-| `BENCH_SKIP_MOTION_JOURNAL` | OFF | OFF | OFF | **ON** | **ON** |
-| `CMAKE_BUILD_TYPE` | Debug | Release | Release | Debug | Debug |
-
-- `DEMO_AXIS_SEQUENCE=ON` 把演示任务编进固件，**上电自动跑三轴序列**；`OFF` 则上电静默，只等上位机命令。
-- `BENCH_SKIP_MOTION_JOURNAL=ON` 跳过 W25Q64 运动日志，W25Q64 有坏块时使用。
+三个开关都由预设固定，不需要手工传 `-D`：`DEMO_AXIS_SEQUENCE=ON` 把演示任务编进固件并上电自动运行；`BENCH_SKIP_MOTION_JOURNAL=ON` 跳过 W25Q64 运动日志。
 
 **缓存不会污染**：`cmake --preset <名>` 会覆盖 `build/<名>/CMakeCache.txt` 里的历史值。实测把 `build/Debug` 手工改成 `ON` 后再 configure，会被纠正回 `OFF`，**不需要 `--fresh`**。每个预设使用独立的 `build/<预设名>/` 目录，切换模式互不影响。
 
@@ -308,7 +306,7 @@ configure 结束时会打印当前模式，这是最直接的确认：
 2. elf 是刚编译的，不是上一次留下的：
 
 ```powershell
-Get-Item build\Debug\PipeRobot_F405RGT6.elf | Select-Object LastWriteTime
+Get-Item build\Bench\PipeRobot_F405RGT6.elf | Select-Object LastWriteTime
 ```
 
 可选：直接检查固件里有没有演示代码。
@@ -318,7 +316,7 @@ arm-none-eabi-nm build\Demo\PipeRobot_F405RGT6.elf  | findstr /i demo   # 有输
 arm-none-eabi-nm build\Debug\PipeRobot_F405RGT6.elf | findstr /i demo   # 无输出
 ```
 
-### 6.4 运行单元测试
+### 6.5 运行单元测试
 
 ```powershell
 cmake -S tests/host -B tests/host/build -G Ninja
@@ -328,7 +326,7 @@ ctest --test-dir tests/host/build --output-on-failure
 
 35 套用例覆盖：电机生命周期、Board 初始化回滚、Modbus 总线、PMC006B6 参数策略、YZ-AIM 协议与停止语义、主机协议帧与黄金帧、传输层、状态上报、看门狗、Job/Worker/Executor、Host Service、`dc_motor` 换向状态机、`vehicle_drive` 斜坡与 guard、`board_pwm_controls` 方向互锁、`aux_io`、诊断与存储。
 
-### 6.5 协议一致性检查
+### 6.6 协议一致性检查
 
 ```powershell
 python Docs/tools/verify_host_protocol_golden_frames.py
