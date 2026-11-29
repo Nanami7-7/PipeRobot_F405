@@ -230,17 +230,31 @@ Docs/                协议、验收标准、执行蓝图、硬件资料
 
 ## 6. 构建与测试
 
-### 6.1 构建固件
+### 6.1 环境要求
+
+| 依赖 | 要求 | 自检 |
+|---|---|---|
+| CMake | ≥ 3.22（presets v3） | `cmake --version` |
+| Ninja | 在 PATH 中 | `ninja --version` |
+| `arm-none-eabi-gcc` | 在 PATH 中 | `arm-none-eabi-gcc --version` |
+| SEGGER J-Link | 仅烧录需要，含 `JLink.exe` | — |
+
+工具链由 `cmake/gcc-arm-none-eabi.cmake` 以 `arm-none-eabi-` **前缀**从 PATH 查找，不写死安装路径，也不需要在命令行额外传 `-DCMAKE_C_COMPILER`。实测 GCC 15.3 与 CMake 4.x 可正常编译。
+
+### 6.2 构建固件
 
 ```powershell
 cmake --preset Debug
 cmake --build --preset Debug --parallel 8
 ```
 
-可用预设：`Debug`、`Release`、`Product`、`Demo`、`Bench`。
+产品位于 `build/Debug/PipeRobot_F405RGT6.elf`（同时生成 `.bin` / `.hex`）。
+
+可选预设（把上面两行里的 `Debug` 换掉即可）：
 
 | 预设 | 行为 |
 |---|---|
+| `Release` | 发布构建，`-Os` 优化 |
 | `Product` | 生产固件，静默上电，启用运动日志落盘 |
 | `Bench` | 台架调试，跳过运动日志（W25Q64 有坏块时用） |
 | `Demo` | 上电自动跑演示序列，**默认不启用** |
@@ -263,9 +277,11 @@ qc
 & "C:\Program Files\SEGGER\JLink\JLink.exe" -CommanderScript flash.jlink
 ```
 
+`JLink.exe` 的路径按实际安装位置调整（J-Link 软件不同版本的目录名会带版本号）。
+
 判断烧录成功看输出里的 `O.K.`，且没有 `Error occurred` / `Failed to`。
 
-### 6.2 运行单元测试
+### 6.3 运行单元测试
 
 ```powershell
 cmake -S tests/host -B tests/host/build -G Ninja
@@ -275,7 +291,7 @@ ctest --test-dir tests/host/build --output-on-failure
 
 35 套用例覆盖：电机生命周期、Board 初始化回滚、Modbus 总线、PMC006B6 参数策略、YZ-AIM 协议与停止语义、主机协议帧与黄金帧、传输层、状态上报、看门狗、Job/Worker/Executor、Host Service、`dc_motor` 换向状态机、`vehicle_drive` 斜坡与 guard、`board_pwm_controls` 方向互锁、`aux_io`、诊断与存储。
 
-### 6.3 协议一致性检查
+### 6.4 协议一致性检查
 
 ```powershell
 python Docs/tools/verify_host_protocol_golden_frames.py
