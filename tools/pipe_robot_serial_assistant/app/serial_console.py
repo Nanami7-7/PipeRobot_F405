@@ -941,7 +941,6 @@ class AboutDialog(QDialog):
         tabs = QTabWidget()
         tabs.addTab(self._build_about_page(), self._t("about_tab_about"))
         tabs.addTab(self._build_skill_page(), self._t("about_tab_skill"))
-        tabs.addTab(self._build_support_page(), self._t("about_tab_support"))
         layout.addWidget(tabs, 1)
 
         close_row = QHBoxLayout()
@@ -1042,52 +1041,6 @@ class AboutDialog(QDialog):
                 self._t("about_link_error_title"),
                 self._t("about_link_error_message", url=url),
             )
-
-    def _build_support_page(self) -> QWidget:
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(22, 20, 22, 20)
-        layout.setSpacing(14)
-
-        message = QLabel(self._t("about_support_message"))
-        message.setWordWrap(True)
-        message.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(message)
-
-        codes = QHBoxLayout()
-        codes.setSpacing(20)
-        codes.addWidget(self._donation_column(ASSETS_DIR / "donate-alipay.jpg", self._t("about_alipay")), 1)
-        codes.addWidget(self._donation_column(ASSETS_DIR / "donate-wechat.png", self._t("about_wechat")), 1)
-        codes.addWidget(self._donation_column(ASSETS_DIR / "donate-kofi.png", "Ko-fi"), 1)
-        layout.addLayout(codes, 1)
-        return page
-
-    def _donation_column(self, path: Path, title: str) -> QWidget:
-        column = QWidget()
-        layout = QVBoxLayout(column)
-        layout.setContentsMargins(0, 0, 0, 0)
-        heading = QLabel(title)
-        heading.setObjectName("sectionTitle")
-        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(heading)
-        layout.addWidget(self._qr_label(path), 1)
-        return column
-
-    def _qr_label(self, path: Path) -> QLabel:
-        label = QLabel()
-        label.setObjectName(f"qr_{path.stem}")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pixmap = QPixmap(str(path))
-        if not pixmap.isNull():
-            label.setPixmap(
-                pixmap.scaled(
-                    210,
-                    210,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        return label
 
     def _update_button_clicked(self) -> None:
         if self.release_url:

@@ -89,6 +89,9 @@ tests/serial_protocol_assistant/
 tools/launch_hardware_acceptance_gui.ps1
 tools/launch_pipe_robot_mcp.ps1
 
+# 上游作者的收款码，不进本仓库
+tools/pipe_robot_serial_assistant/app/assets/donate-*
+
 # 注：tools/pipe_robot_serial_assistant/ 作为上位机参考实现已入库
 
 # ===== AI 工作目录（仅本地，不入库） =====
