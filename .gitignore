@@ -74,6 +74,9 @@ Docs/W25Q64/**/*.map
 # ===== 与项目无关的孤立文件 =====
 pelican_bicycle_animation.html
 
+# ===== Keil MDK 工程（项目走 CMake，.ioc 的 TargetToolchain=CMake） =====
+MDK-ARM/
+
 # ===== 本机专用脚本（含本机绝对路径，fork 后不可用） =====
 build_flash.bat
 build_flash.ps1
