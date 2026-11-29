@@ -21,7 +21,8 @@
 extern "C" {
 #endif
 
-#define HOST_DISPATCH_AXIS_COUNT 3U
+#define HOST_DISPATCH_AXIS_COUNT 3U /* physical RS485 handles */
+#define HOST_DISPATCH_LOGICAL_AXIS_COUNT 4U
 #define HOST_DISPATCH_BROADCAST_AXIS 0U
 
 /* GET_DEVICE_INFO 返回的设备类型和原生单位编码。 */
@@ -53,8 +54,10 @@ struct host_dispatch_device_info {
 struct host_dispatch {
     struct motor_base *axes[HOST_DISPATCH_AXIS_COUNT];
     struct host_watchdog *watchdog;
+    struct dc_motor *dc;
+    struct vehicle_drive *vehicle;
     struct host_dispatch_device_info
-        device_info[HOST_DISPATCH_AXIS_COUNT];
+        device_info[HOST_DISPATCH_LOGICAL_AXIS_COUNT];
 };
 
 /* 使用项目默认的三轴设备类型和单位初始化分发上下文。 */

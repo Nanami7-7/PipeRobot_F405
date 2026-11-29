@@ -374,6 +374,328 @@ static int test_validation_and_buffer_errors(void)
     return 0;
 }
 
+static int test_extended_commands_encode_decode(void)
+{
+    static const uint8_t zero_payload_commands[] = {
+        HOST_PROTOCOL_CMD_AUX_FORWARD,
+        HOST_PROTOCOL_CMD_AUX_REVERSE,
+        HOST_PROTOCOL_CMD_AUX_STOP,
+        HOST_PROTOCOL_CMD_GET_AUX_STATUS
+    };
+    uint8_t buffer[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    struct host_protocol_frame frame;
+    struct host_protocol_frame decoded;
+    size_t length = 0U;
+    size_t index;
+    uint16_t value = 0U;
+    uint32_t value32 = 0U;
+
+    CHECK(HOST_PROTOCOL_TYPE_DIAGNOSTIC == 0x83U);
+    CHECK(HOST_PROTOCOL_CMD_AUX_FORWARD == 0x70U);
+    CHECK(HOST_PROTOCOL_CMD_AUX_REVERSE == 0x71U);
+    CHECK(HOST_PROTOCOL_CMD_AUX_STOP == 0x72U);
+    CHECK(HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET == 0x73U);
+    CHECK(HOST_PROTOCOL_CMD_GET_AUX_STATUS == 0x74U);
+    CHECK(HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC == 0x80U);
+    CHECK(HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC == 0x81U);
+    CHECK(HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC == 0x82U);
+    CHECK(HOST_PROTOCOL_RESULT_STORAGE == 0x0013U);
+    CHECK(HOST_PROTOCOL_RESULT_NOT_CONFIGURED == 0x0014U);
+
+    for (index = 0U; index < sizeof(zero_payload_commands); ++index) {
+        host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST,
+                                 (uint16_t)(0x4000U + index),
+                                 zero_payload_commands[index], 0U);
+        CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+        CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+              HOST_PROTOCOL_OK);
+        CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+        CHECK(decoded.command == zero_payload_commands[index]);
+        CHECK(decoded.axis == 0U);
+        CHECK(decoded.payload_length == 0U);
+    }
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 0x1234U,
+                             HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET, 0U);
+    frame.payload_length = HOST_PROTOCOL_CAMERA_LIGHT_SET_REQUEST_LENGTH;
+    frame.payload[0] = 1U;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(buffer[4] == 0x34U && buffer[5] == 0x12U);
+    CHECK(buffer[8] == 1U && buffer[9] == 0U);
+    CHECK(buffer[10] == 1U);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.command == HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET);
+    CHECK(decoded.payload_length == 1U && decoded.payload[0] == 1U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 0x2001U,
+                             HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_GET_REQUEST_LENGTH;
+    frame.payload[0] = 0x01U;
+    frame.payload[1] = 0x00U;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(buffer[8] == 0x02U && buffer[9] == 0x00U);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.command == HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC);
+    CHECK(decoded.payload[0] == 0x01U && decoded.payload[1] == 0x00U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 0x2002U,
+                             HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_ACK_REQUEST_LENGTH;
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 0U,
+                                          0x1234U) == HOST_PROTOCOL_OK);
+    frame.payload[2] = 0x00U;
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 3U,
+                                          1U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_read_u16(decoded.payload, decoded.payload_length, 0U,
+                                         &value) == HOST_PROTOCOL_OK);
+    CHECK(value == 0x1234U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 0x2003U,
+                             HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_CLEAR_REQUEST_LENGTH;
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 0U,
+                                          0x1234U) == HOST_PROTOCOL_OK);
+    frame.payload[2] = 0x00U;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.payload[0] == 0x34U && decoded.payload[1] == 0x12U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 0x2201U,
+                             HOST_PROTOCOL_CMD_GET_AUX_STATUS, 0U);
+    frame.payload_length = HOST_PROTOCOL_AUX_STATUS_RESPONSE_LENGTH;
+    CHECK(host_protocol_payload_write_u16(
+              frame.payload, frame.payload_length, 0U,
+              HOST_PROTOCOL_RESULT_OK) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u32(frame.payload, frame.payload_length, 2U,
+                                          0x11223344U) == HOST_PROTOCOL_OK);
+    frame.payload[6] = 0xA5U;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(buffer[10] == 0x00U && buffer[11] == 0x00U);
+    CHECK(buffer[12] == 0x44U && buffer[13] == 0x33U &&
+          buffer[14] == 0x22U && buffer[15] == 0x11U);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_read_u32(decoded.payload, decoded.payload_length, 2U,
+                                         &value32) == HOST_PROTOCOL_OK);
+    CHECK(value32 == 0x11223344U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 0x2202U,
+                             HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_RESPONSE_LENGTH;
+    CHECK(host_protocol_payload_write_u16(
+              frame.payload, frame.payload_length, 0U,
+              HOST_PROTOCOL_RESULT_OK) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 2U,
+                                          0x1234U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 4U,
+                                          3U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 6U,
+                                          60U) == HOST_PROTOCOL_OK);
+    frame.payload[8] = HOST_PROTOCOL_DIAGNOSTIC_RECORD_KIND_EVENT;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(buffer[12] == 0x34U && buffer[13] == 0x12U);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.type == HOST_PROTOCOL_TYPE_RESPONSE);
+    CHECK(decoded.command == HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC);
+    CHECK(host_protocol_payload_read_u16(decoded.payload, decoded.payload_length, 2U,
+                                         &value) == HOST_PROTOCOL_OK);
+    CHECK(value == 0x1234U);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_DIAGNOSTIC, 0x2203U,
+                             HOST_PROTOCOL_DIAGNOSTIC_COMMAND, 0U);
+    frame.payload_length = HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH + 2U;
+    frame.payload[0] = HOST_PROTOCOL_DIAGNOSTIC_VERSION;
+    frame.payload[1] = HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST;
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 2U,
+                                          0x1234U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 4U,
+                                          0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length, 6U,
+                                          3U) == HOST_PROTOCOL_OK);
+    frame.payload[8] = HOST_PROTOCOL_DIAGNOSTIC_RECORD_KIND_EVENT;
+    frame.payload[9] = 2U;
+    frame.payload[10] = 0x01U;
+    frame.payload[11] = 0x00U;
+    CHECK(host_protocol_encode(&frame, buffer, sizeof(buffer), &length) ==
+          HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(buffer, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.type == HOST_PROTOCOL_TYPE_DIAGNOSTIC);
+    CHECK(decoded.command == HOST_PROTOCOL_DIAGNOSTIC_COMMAND);
+    CHECK(decoded.payload[10] == 0x01U && decoded.payload[11] == 0x00U);
+    return 0;
+}
+
+static void init_valid_diagnostic_frame(struct host_protocol_frame *frame)
+{
+    host_protocol_frame_init(frame, HOST_PROTOCOL_TYPE_DIAGNOSTIC, 0x0305U,
+                             HOST_PROTOCOL_DIAGNOSTIC_COMMAND, 0U);
+    frame->payload_length = HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH + 2U;
+    frame->payload[0] = HOST_PROTOCOL_DIAGNOSTIC_VERSION;
+    frame->payload[1] = (uint8_t)(HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST |
+                                  HOST_PROTOCOL_DIAGNOSTIC_FLAG_LAST);
+    frame->payload[2] = 0x34U;
+    frame->payload[3] = 0x12U;
+    frame->payload[4] = 0U;
+    frame->payload[5] = 0U;
+    frame->payload[6] = 1U;
+    frame->payload[7] = 0U;
+    frame->payload[8] = HOST_PROTOCOL_DIAGNOSTIC_RECORD_KIND_EVENT;
+    frame->payload[9] = 2U;
+    frame->payload[10] = 0x01U;
+    frame->payload[11] = 0x00U;
+}
+
+static int test_diagnostic_frame_contract(void)
+{
+    struct host_protocol_frame frame;
+
+    init_valid_diagnostic_frame(&frame);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    frame.payload[0] = 2U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_VERSION);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[1] = 0x04U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[2] = 0U;
+    frame.payload[3] = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[4] = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[6] = 0U;
+    frame.payload[7] = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[8] = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[9] = (uint8_t)(HOST_PROTOCOL_DIAGNOSTIC_FRAGMENT_DATA_MAX + 1U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[1] = HOST_PROTOCOL_DIAGNOSTIC_FLAG_LAST;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload[1] = HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST;
+    frame.payload[4] = 1U;
+    frame.payload[6] = 2U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload_length = HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH + 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    return 0;
+}
+
+static int test_extended_command_payload_boundaries(void)
+{
+    struct host_protocol_frame frame;
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 300U,
+                             HOST_PROTOCOL_CMD_AUX_FORWARD, 0U);
+    frame.payload_length = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = 0U;
+    frame.axis = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 301U,
+                             HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET, 0U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_CAMERA_LIGHT_SET_REQUEST_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload_length += 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 302U,
+                             HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_GET_REQUEST_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_GET_REQUEST_LENGTH + 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_GET_REQUEST_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    frame.command = HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC;
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_ACK_REQUEST_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_ACK_REQUEST_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    frame.command = HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC;
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_CLEAR_REQUEST_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_CLEAR_REQUEST_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 303U,
+                             HOST_PROTOCOL_CMD_GET_AUX_STATUS, 0U);
+    frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_OK & 0xFFU);
+    frame.payload[1] = (uint8_t)(HOST_PROTOCOL_RESULT_OK >> 8U);
+    frame.payload_length = HOST_PROTOCOL_AUX_STATUS_RESPONSE_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_AUX_STATUS_RESPONSE_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload_length = HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH;
+    frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_NOT_CONFIGURED & 0xFFU);
+    frame.payload[1] = (uint8_t)(HOST_PROTOCOL_RESULT_NOT_CONFIGURED >> 8U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 304U,
+                             HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC, 0U);
+    frame.payload_length = HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH;
+    frame.payload[0] = (uint8_t)(HOST_PROTOCOL_RESULT_STORAGE & 0xFFU);
+    frame.payload[1] = (uint8_t)(HOST_PROTOCOL_RESULT_STORAGE >> 8U);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload[0] = 0U;
+    frame.payload[1] = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_RESPONSE_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_RESPONSE_LENGTH;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_DIAGNOSTIC, 305U,
+                             HOST_PROTOCOL_DIAGNOSTIC_COMMAND, 0U);
+    frame.payload_length = HOST_PROTOCOL_DIAGNOSTIC_MIN_PAYLOAD_LENGTH - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    init_valid_diagnostic_frame(&frame);
+    frame.payload_length = HOST_PROTOCOL_MAX_PAYLOAD;
+    frame.payload[9] = (uint8_t)(HOST_PROTOCOL_MAX_PAYLOAD -
+                                 HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH);
+    frame.payload[1] = HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST;
+    frame.payload[6] = 2U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload_length = HOST_PROTOCOL_MAX_PAYLOAD - 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = HOST_PROTOCOL_MAX_PAYLOAD + 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_LENGTH);
+    init_valid_diagnostic_frame(&frame);
+    frame.axis = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+    frame.axis = 0U;
+    frame.command = HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_COMMAND);
+
+    /* New commands are strict, while an actually unknown request remains
+     * accepted for dispatch-layer UNKNOWN_COMMAND compatibility. */
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST, 306U, 0x7DU, 0U);
+    frame.payload_length = HOST_PROTOCOL_MAX_PAYLOAD;
+    memset(frame.payload, 0x5AU, frame.payload_length);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.axis = 4U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+    return 0;
+}
+
 static int test_unknown_request_and_response_contracts(void)
 {
     struct host_protocol_frame frame;
@@ -406,8 +728,210 @@ static int test_unknown_request_and_response_contracts(void)
     return 0;
 }
 
+static int test_axis4_request_and_device_info_contracts(void)
+{
+    static const uint8_t supported[] = {
+        HOST_PROTOCOL_CMD_ENABLE, HOST_PROTOCOL_CMD_DISABLE,
+        HOST_PROTOCOL_CMD_STOP, HOST_PROTOCOL_CMD_SET_VELOCITY,
+        HOST_PROTOCOL_CMD_SET_DC_OUTPUT, HOST_PROTOCOL_CMD_GET_STATUS,
+        HOST_PROTOCOL_CMD_GET_DEVICE_INFO
+    };
+    static const uint8_t unsupported[] = {
+        HOST_PROTOCOL_CMD_MOVE_RELATIVE,
+        HOST_PROTOCOL_CMD_MOVE_ABSOLUTE, HOST_PROTOCOL_CMD_GET_MODE,
+        HOST_PROTOCOL_CMD_SET_MODE
+    };
+    struct host_protocol_frame frame;
+    struct host_protocol_frame decoded;
+    uint8_t encoded[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t length = 0U;
+    unsigned index;
+
+    for (index = 0U; index < sizeof(supported); ++index) {
+        host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST,
+                                 (uint16_t)(0x4100U + index), supported[index], 4U);
+        if (frame.command == HOST_PROTOCOL_CMD_SET_VELOCITY) {
+            frame.payload_length = 4U;
+            CHECK(host_protocol_payload_write_i32(frame.payload, 4U, 0U, 1200) ==
+                  HOST_PROTOCOL_OK);
+        } else if (frame.command == HOST_PROTOCOL_CMD_SET_DC_OUTPUT) {
+            frame.payload_length = HOST_PROTOCOL_DC_OUTPUT_REQUEST_LENGTH;
+            frame.payload[0] = 1U;
+            CHECK(host_protocol_payload_write_u16(
+                      frame.payload, frame.payload_length, 1U, 1000U) ==
+                  HOST_PROTOCOL_OK);
+        }
+        CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) ==
+              HOST_PROTOCOL_OK);
+        CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+        CHECK(decoded.axis == 4U && decoded.command == supported[index]);
+        frame.axis = 5U;
+        CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+    }
+    for (index = 0U; index < sizeof(unsupported); ++index) {
+        host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_REQUEST,
+                                 0x4200U, unsupported[index], 4U);
+        if (frame.command == HOST_PROTOCOL_CMD_MOVE_RELATIVE ||
+            frame.command == HOST_PROTOCOL_CMD_MOVE_ABSOLUTE) {
+            frame.payload_length = 8U;
+        } else if (frame.command == HOST_PROTOCOL_CMD_SET_MODE) {
+            frame.payload_length = 1U;
+            frame.payload[0] = HOST_PROTOCOL_MODE_POSITION;
+        }
+        CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+        CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) ==
+              HOST_PROTOCOL_ERR_INVALID_AXIS);
+        CHECK(length == 0U);
+    }
+
+    /* Axis 4 GET_STATUS is a normal query; status responses use the 28-byte
+     * command-output extension, with no measured RPM field. */
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_STATUS, 0x4250U,
+                             HOST_PROTOCOL_CMD_GET_STATUS, 4U);
+    frame.payload_length = 28U;
+    memset(frame.payload, 0, frame.payload_length);
+    frame.payload[24U] = 1U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload[25U] = 0xE8U;
+    frame.payload[26U] = 0x03U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    frame.payload[26U] = 0x04U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 0x4300U,
+                             HOST_PROTOCOL_CMD_GET_DEVICE_INFO, 0U);
+    frame.payload_length = 19U; /* result + count + four 4-byte entries */
+    memset(frame.payload, 0, frame.payload_length);
+    frame.payload[2] = 4U;
+    for (index = 0U; index < 4U; ++index) {
+        CHECK(host_protocol_payload_write_u16(frame.payload, frame.payload_length,
+                                              (uint16_t)(3U + 4U * index),
+                                              (uint16_t)(index + 1U)) == HOST_PROTOCOL_OK);
+    }
+    CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.payload_length == 19U && decoded.payload[2] == 4U);
+    frame.payload[2] = 3U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    return 0;
+}
+
+static int test_stop_all_four_result_wire_contract(void)
+{
+    struct host_protocol_frame frame;
+    struct host_protocol_frame decoded;
+    uint8_t encoded[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t length = 0U;
+    uint16_t crc;
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_RESPONSE, 0x4400U,
+                             HOST_PROTOCOL_CMD_STOP_ALL, 0U);
+    frame.payload_length = 10U;
+    memset(frame.payload, 0, frame.payload_length);
+    CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.payload_length == 10U);
+
+    /* A legacy, CRC-correct eight-byte STOP_ALL must not reach dispatch. */
+    encoded[8] = 8U;
+    length = HOST_PROTOCOL_FIXED_OVERHEAD + 8U;
+    crc = host_protocol_crc16_modbus(&encoded[2], length - 4U);
+    encoded[length - 2U] = (uint8_t)crc;
+    encoded[length - 1U] = (uint8_t)(crc >> 8U);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = 8U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+
+    frame.payload_length = 10U;
+    CHECK(host_protocol_payload_write_u16(frame.payload, 10U, 8U,
+                                          HOST_PROTOCOL_RESULT_NOT_CONFIGURED) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 10U, 0U,
+                                          HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.payload[8] == HOST_PROTOCOL_RESULT_NOT_CONFIGURED);
+    frame.payload[8] = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    return 0;
+}
+
+static int test_axis4_status_flags_reserved_and_length_contract(void)
+{
+    static const struct {
+        uint16_t offset;
+        uint16_t invalid_value;
+    } invalid_fields[] = {
+        {2U, UINT16_C(0x0002)}, /* measured speed is reserved, never valid */
+        {2U, UINT16_C(0x0010)},
+        {4U, UINT16_C(0x0020)},
+        {6U, UINT16_C(0x0020)},
+        {12U, UINT16_C(0x0001)} /* reserved actual_rpm must remain zero */
+    };
+    struct host_protocol_frame frame;
+    struct host_protocol_frame decoded;
+    uint8_t encoded[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t length = 0U;
+    unsigned index;
+
+    host_protocol_frame_init(&frame, HOST_PROTOCOL_TYPE_STATUS, 0x4500U,
+                             HOST_PROTOCOL_CMD_GET_STATUS, 4U);
+    frame.payload_length = 28U;
+    memset(frame.payload, 0, frame.payload_length);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 2U, 0x000dU) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 4U, 0x001fU) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 6U, 0x0013U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 16U, 24000U) == HOST_PROTOCOL_OK);
+    frame.payload[24U] = 1U;
+    frame.payload[25U] = 0xE8U;
+    frame.payload[26U] = 0x03U;
+    CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) == HOST_PROTOCOL_OK);
+    CHECK(length == HOST_PROTOCOL_FIXED_OVERHEAD + 28U);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+    CHECK(decoded.axis == 4U && decoded.payload_length == 28U);
+    for (index = 0U; index < sizeof(invalid_fields) / sizeof(invalid_fields[0]); ++index) {
+        struct host_protocol_frame invalid = frame;
+        CHECK(host_protocol_payload_write_u16(invalid.payload, 28U,
+                                              invalid_fields[index].offset,
+                                              invalid_fields[index].invalid_value) == HOST_PROTOCOL_OK);
+        CHECK(host_protocol_validate_frame(&invalid) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    }
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 8U, 1200U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 8U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 0U,
+                                          HOST_PROTOCOL_RESULT_NOT_CONFIGURED) == HOST_PROTOCOL_OK);
+    /* A non-OK axis4 status must not carry stale target/state/fault data. */
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 2U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 4U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 6U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 8U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 16U, 0U) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_payload_write_u32(frame.payload, 28U, 20U, 0U) == HOST_PROTOCOL_OK);
+    frame.payload[24U] = 0U;
+    CHECK(host_protocol_payload_write_u16(frame.payload, 28U, 25U, 0U) == HOST_PROTOCOL_OK);
+    frame.payload[27U] = 0U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_encode(&frame, encoded, sizeof(encoded), &length) == HOST_PROTOCOL_OK);
+    CHECK(host_protocol_decode(encoded, length, &decoded) == HOST_PROTOCOL_OK);
+    frame.payload_length = 40U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.payload_length = 24U;
+    frame.axis = 3U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+    frame.axis = 5U;
+    CHECK(host_protocol_validate_frame(&frame) == HOST_PROTOCOL_ERR_INVALID_AXIS);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_axis4_request_and_device_info_contracts() == 0);
+    CHECK(test_stop_all_four_result_wire_contract() == 0);
+    CHECK(test_axis4_status_flags_reserved_and_length_contract() == 0);
     CHECK(test_crc_and_encode_decode() == 0);
     CHECK(test_mode_frames_and_heartbeat() == 0);
     CHECK(test_payload_access_helpers() == 0);
@@ -417,6 +941,9 @@ int main(void)
     CHECK(test_status_and_response_contracts() == 0);
     CHECK(test_validation_and_buffer_errors() == 0);
     CHECK(test_unknown_request_and_response_contracts() == 0);
+    CHECK(test_extended_commands_encode_decode() == 0);
+    CHECK(test_diagnostic_frame_contract() == 0);
+    CHECK(test_extended_command_payload_boundaries() == 0);
     puts("host protocol tests passed");
     return 0;
 }

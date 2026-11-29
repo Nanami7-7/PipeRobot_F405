@@ -125,8 +125,7 @@ static bool async_cancel_filter_is_valid(
 {
     return filter != NULL &&
            (!filter->match_axis ||
-            (filter->axis >= 1U &&
-             filter->axis <= HOST_MOTOR_JOB_AXIS_COUNT));
+            (filter->axis <= HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT));
 }
 
 /* 与 host_motor_worker 的取消筛选保持相同的值语义。 */
@@ -137,15 +136,17 @@ static bool async_job_is_motion(const struct host_motor_job *job)
     }
 
     switch (job->operation) {
+    case HOST_MOTOR_JOB_ENABLE:
     case HOST_MOTOR_JOB_MOVE_RELATIVE:
     case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
     case HOST_MOTOR_JOB_SET_VELOCITY:
+    case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+    case HOST_MOTOR_JOB_SET_VEHICLE:
         return true;
     case HOST_MOTOR_JOB_NONE:
     case HOST_MOTOR_JOB_DEVICE_INFO:
     case HOST_MOTOR_JOB_HEARTBEAT:
     case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
-    case HOST_MOTOR_JOB_ENABLE:
     case HOST_MOTOR_JOB_DISABLE:
     case HOST_MOTOR_JOB_STOP:
     case HOST_MOTOR_JOB_STOP_ALL:
@@ -334,11 +335,15 @@ static bool async_get_safety_cancel_filter(
 
     switch (job->operation) {
     case HOST_MOTOR_JOB_STOP:
-        if (job->axis < 1U || job->axis > HOST_MOTOR_JOB_AXIS_COUNT) {
+        if (job->axis < 1U || job->axis > HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT) {
             return false;
         }
         filter->match_axis = true;
         filter->axis = job->axis;
+        return true;
+    case HOST_MOTOR_JOB_STOP_VEHICLE:
+        filter->match_axis = true;
+        filter->axis = 0;
         return true;
     case HOST_MOTOR_JOB_STOP_ALL:
         filter->match_axis = false;
@@ -595,11 +600,28 @@ static int async_cancel_pending(
     return ret;
 }
 
+static int async_has_pending_safety(void *context, bool *pending)
+{
+    struct host_motor_async_port *port =
+        (struct host_motor_async_port *)context;
+
+    if (pending == NULL || !async_port_is_ready(port)) {
+        if (pending != NULL) {
+            *pending = false;
+        }
+        return pending == NULL ? HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT
+                               : HOST_MOTOR_PORT_ERR_NOT_INITIALIZED;
+    }
+    *pending = uxQueueMessagesWaiting(port->safety_queue) > 0U;
+    return HOST_MOTOR_PORT_OK;
+}
+
 static const struct host_motor_job_port_ops async_port_ops = {
     .submit = async_submit_normal,
     .submit_safety = async_submit_safety,
     .pop_completion = async_pop_completion,
-    .cancel_pending = async_cancel_pending
+    .cancel_pending = async_cancel_pending,
+    .has_pending_safety = async_has_pending_safety
 };
 
 int host_motor_async_port_init(

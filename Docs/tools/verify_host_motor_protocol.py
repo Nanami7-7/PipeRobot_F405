@@ -28,6 +28,11 @@ COMMANDS = {
     0x40: "GET_STATUS",
     0x50: "GET_MODE",
     0x51: "SET_MODE",
+    0x75: "SET_DC_OUTPUT",
+    0x76: "SET_VEHICLE",
+    0x77: "STOP_VEHICLE",
+    0x78: "GET_VEHICLE_STATUS",
+    0x79: "CLEAR_VEHICLE_FAULT",
 }
 
 REQUEST_LENGTHS = {
@@ -44,6 +49,7 @@ REQUEST_LENGTHS = {
     0x40: 0,
     0x50: 0,
     0x51: 1,
+    0x75: 3, 0x76: 3, 0x77: 0, 0x78: 0, 0x79: 0,
 }
 
 # 文档中的真实示例行全部使用两位十六进制字节；占位字段不会被识别。
@@ -144,13 +150,19 @@ def validate_axis(frame) -> None:
     axis = frame["axis"]
     line_no = frame["line"]
 
-    if command in (0x02, 0x03, 0x31):
+    if command in (0x02, 0x03, 0x31, 0x76, 0x77, 0x78, 0x79):
         if axis != 0:
             fail(f"line {line_no}: command 0x{command:02X} requires axis 0")
+    elif command == 0x75:
+        if axis != 4:
+            fail(f"line {line_no}: SET_DC_OUTPUT requires axis 4")
     elif command == 0x01:
-        if axis > 3:
-            fail(f"line {line_no}: GET_DEVICE_INFO axis must be 0..3")
-    elif command in (0x10, 0x11, 0x20, 0x21, 0x22, 0x30, 0x40):
+        if axis > 4:
+            fail(f"line {line_no}: GET_DEVICE_INFO axis must be 0..4")
+    elif command in (0x10, 0x11, 0x22, 0x30):
+        if axis not in (1, 2, 3, 4):
+            fail(f"line {line_no}: command 0x{command:02X} requires axis 1..4")
+    elif command in (0x20, 0x21, 0x40):
         if axis not in (1, 2, 3):
             fail(f"line {line_no}: command 0x{command:02X} requires axis 1..3")
     elif command in (0x50, 0x51):
@@ -175,6 +187,11 @@ def validate_request_shape(frame) -> None:
         )
     validate_axis(frame)
 
+    if command in (0x75, 0x76):
+        modes = (1, 2, 3) if command == 0x75 else (1, 2)
+        duty = u16(payload[1:3])
+        if payload[0] not in modes or duty > 1000 or (payload[0] == 3 and duty):
+            fail(f"line {line_no}: invalid PWM mode/duty")
     if command == 0x02 and payload:
         fail(f"line {line_no}: HEARTBEAT payload must be empty")
     if command in (0x20, 0x21) and len(payload) != 8:
@@ -192,14 +209,35 @@ def validate_response_shape(frame) -> None:
     command = frame["command"]
     payload = frame["packet"][10:-2]
     line_no = frame["line"]
-    validate_axis(frame)
 
+    # 周期状态上报按轴号和 payload 长度分流；不能先套用普通请求的轴约束。
     if frame["type"] == 0x82:
-        if command != 0x40 or frame["axis"] not in (1, 2, 3):
-            fail(f"line {line_no}: type=82 is only a per-axis status report")
-        if len(payload) != 40:
-            fail(f"line {line_no}: type=82 status payload must be 40 bytes")
+        if command != 0x40 or frame["axis"] not in (1, 2, 3, 4):
+            fail(f"line {line_no}: type=82 is only a per-axis status report for axis 1..4")
+        if frame["axis"] in (1, 2, 3):
+            if len(payload) != 40:
+                fail(f"line {line_no}: axes 1..3 type=82 status payload must be 40 bytes")
+            return
+        if len(payload) != 28:
+            fail(f"line {line_no}: axis-4 type=82 status payload must be 28 bytes")
+        mode, duty = payload[24], u16(payload[25:27])
+        if payload[27] or mode > 3 or duty > 1000 or (mode in (0, 3) and duty):
+            fail(f"line {line_no}: invalid axis-4 PWM output")
+        if u16(payload[:2]) != 0 and any(payload[2:]):
+            fail(f"line {line_no}: failed axis-4 status must clear all fields")
+        valid_fields = u16(payload[2:4])
+        state_flags = u16(payload[6:8])
+        if valid_fields & ~0x000D:
+            fail(f"line {line_no}: axis-4 status has reserved valid_fields bits set")
+        if state_flags & ~0x001F:
+            fail(f"line {line_no}: axis-4 status has reserved state_flags bits set")
+        if payload[8:16] != bytes(8):
+            fail(f"line {line_no}: axis-4 reserved_0 must be zero; it is not actual RPM")
+        if u16(payload[:2]) != 0 and (valid_fields != 0 or u16(payload[4:6]) != 0):
+            fail(f"line {line_no}: failed axis-4 status must clear valid_fields/state_valid")
         return
+
+    validate_axis(frame)
 
     # type=81：所有响应至少带 result:u16 LE。
     if len(payload) < 2:
@@ -221,8 +259,17 @@ def validate_response_shape(frame) -> None:
         if result == RESULT_COMMAND_CANCELLED:
             if len(payload) != 2:
                 fail(f"line {line_no}: cancelled STOP_ALL response must contain result only")
-        elif len(payload) != 8:
-            fail(f"line {line_no}: executed STOP_ALL response must contain four u16 results")
+        elif len(payload) not in (10, 12):
+            fail(
+                f"line {line_no}: executed STOP_ALL response must contain "
+                "12-byte results (overall + axes 1..4 + vehicle)"
+            )
+    elif command == 0x78:
+        if result == 0:
+            if len(payload) != 9 or payload[2] not in (1, 2) or u16(payload[3:5]) > 1000 or u16(payload[5:7]) > 1000 or payload[7] > 3 or payload[8] & ~3:
+                fail(f"line {line_no}: invalid vehicle status")
+        elif len(payload) != 2:
+            fail(f"line {line_no}: failed vehicle status contains result only")
     elif command == 0x40:
         if result == 0:
             if len(payload) != 40:
@@ -285,7 +332,7 @@ def validate_cancellation_result_code(frames) -> None:
             continue
         payload = frame["packet"][10:-2]
         if len(payload) >= 2 and u16(payload[:2]) == RESULT_COMMAND_CANCELLED:
-            if frame["command"] not in (0x20, 0x21, 0x22, 0x30, 0x31, 0x50, 0x51):
+            if frame["command"] not in (0x20, 0x21, 0x22, 0x30, 0x31, 0x50, 0x51, 0x75, 0x76, 0x77, 0x78, 0x79):
                 fail(
                     f"line {frame['line']}: COMMAND_CANCELLED used for an unsupported command"
                 )
@@ -331,7 +378,7 @@ def validate_pairs(frames) -> None:
 
 
 def validate_status_payload_examples(frames) -> None:
-    # 成功的 GET_STATUS 与所有 type=82 上报使用同一 40 字节状态布局。
+    # Axes 1..3 use the 40-byte status layout; axis 4 uses the 28-byte no-RPM active layout.
     # 失败/取消的普通 GET_STATUS 响应只有 result:u16，不带状态字段。
     status_frames = [
         frame for frame in frames if frame["command"] == 0x40 and frame["type"] in (0x81, 0x82)
@@ -343,6 +390,12 @@ def validate_status_payload_examples(frames) -> None:
         if frame["type"] == 0x81 and u16(payload[:2]) != 0:
             if len(payload) != 2:
                 fail(f"line {frame['line']}: failed GET_STATUS must contain result only")
+            continue
+        if frame["type"] == 0x82 and frame["axis"] == 4:
+            if len(payload) != 28 or payload[8:16] != bytes(8):
+                fail(f"line {frame['line']}: axis-4 status must be 28 bytes with zero reserved_0")
+            if u16(payload[2:4]) & ~0x000D or u16(payload[6:8]) & ~0x001F:
+                fail(f"line {frame['line']}: axis-4 status reserved bits are set")
             continue
         if len(payload) != 40:
             fail(f"line {frame['line']}: successful status payload is not 40 bytes")
@@ -381,19 +434,25 @@ def validate_semantic_examples(frames) -> None:
         command=0x01,
         axis=0,
         payload=bytes.fromhex(
-            "00 00 03"
+            "00 00 04"
             "01 01 01 01"
             "02 01 01 01"
             "03 02 02 02"
+            "04 03 00 03"
         ),
     )
     require_frame(response_frames, "successful GET_STATUS response", command=0x40, payload=None)
-    require_frame(response_frames, "STOP_ALL all-success response", command=0x31, payload=bytes(8))
+    require_frame(
+        response_frames,
+        "four-axis STOP_ALL all-success response",
+        command=0x31,
+        payload=bytes(12),
+    )
     require_frame(
         response_frames,
         "STOP_ALL partial-result response",
         command=0x31,
-        payload=bytes.fromhex("0D 00 00 00 00 00 0A 00"),
+        payload=bytes.fromhex("0D 00 00 00 00 00 0A 00 00 00 00 00"),
     )
     require_frame(
         response_frames,
@@ -445,6 +504,18 @@ def validate_semantic_examples(frames) -> None:
         axis=3,
         payload=bytes.fromhex("B0 04 00 00"),
     )
+    for command, axis, payload in (
+        (0x75, 4, bytes.fromhex("01 F4 01")),
+        (0x76, 0, bytes.fromhex("01 2C 01")),
+        (0x77, 0, b""), (0x78, 0, b""), (0x79, 0, b""),
+    ):
+        require_frame(request_frames, f"PWM/vehicle command {command:02X}",
+                      command=command, axis=axis, payload=payload)
+        require_frame(response_frames, f"PWM/vehicle response {command:02X}",
+                      command=command, axis=axis, payload=None)
+    require_frame(frames, "axis-4 28-byte PWM status report", frame_type=0x82,
+                  command=0x40, axis=4,
+                  payload=bytes.fromhex("00 00 04 00 1F 00 03 00 00 00 00 00 00 00 00 00 C0 5D 00 00 00 00 00 00 01 F4 01 00"))
     require_frame(
         request_frames,
         "HEARTBEAT request",
@@ -508,7 +579,7 @@ def validate_document_scope(text: str) -> None:
         "默认每 **500 ms**",
         "不是硬件急停",
         "相对运动尤其不能重发",
-        "待实机确认",
+        "\u53cd\u9988\u6709\u6548\u6027\u5fc5\u987b\u4ee5\u72b6\u6001\u5e27",
         "TARGET_REACHED",
         "写目标速度 `0`",
         "统一使用有符号数",

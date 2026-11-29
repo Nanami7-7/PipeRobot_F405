@@ -26,8 +26,13 @@ static int motor_era_set_special_function(struct motor_era *motor,
 static MOTOR_ERA_UNUSED int motor_era_set_multiturn_zero(struct motor_era *motor);
 
 /* YZ-AIM 手册中的保持寄存器和设备专用功能码。 */
+#define ERA_REG_MODBUS_ENABLE  ((uint16_t)0x00U)
 #define ERA_REG_ENABLE          ((uint16_t)0x01U)
 #define ERA_REG_TARGET_SPEED    ((uint16_t)0x02U)
+/* 位置移动前 0x02 目标速度(RAM,上电为0)未设时写的默认最大速度 r/min。 */
+#define MOTOR_ERA_DEFAULT_VELOCITY 300
+/* 软限位容差（计数）：覆盖零点偏移/抖动，约 1.25°（1024 脉冲）。 */
+#define MOTOR_ERA_LIMIT_TOLERANCE_COUNTS 1024
 #define ERA_REG_ACCELERATION    ((uint16_t)0x03U)
 #define ERA_REG_ALARM           ((uint16_t)0x0eU)
 #define ERA_REG_CURRENT         ((uint16_t)0x0fU)
@@ -80,15 +85,61 @@ static int era_read_position(struct motor_era *self, int32_t *position)
     return ret;
 }
 
+/*
+ * 确保 0x00 (Modbus 使能) = 1。
+ *
+ * 该寄存器上电默认是 0，而且驱动器在掉电/复位后会自己清回 0；此时位置命令
+ * (0x78/0x7B)、目标速度写入和使能写入都会被设备拒绝，表现就是"轴 3 有时
+ * 突然不响应"。固件原先只在 era_init_op() 里写过一次，一旦驱动器中途复位
+ * 就不会再补写——这正是现场时好时坏的来源。
+ *
+ * 因此每个会改动设备状态的命令执行前都确认一次：读到 1 就直接通过，
+ * 读到 0 就写 1 并读回确认，最多 attempts 轮。
+ */
+static int era_ensure_modbus_enable(struct motor_era *self, unsigned attempts)
+{
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
+
+    for (attempt = 0U; attempt < attempts; ++attempt) {
+        uint16_t value = 0U;
+
+        ret = era_read(self, ERA_REG_MODBUS_ENABLE, &value);
+        if (ret == MOTOR_OK && value == 1U) {
+            return MOTOR_OK;
+        }
+        if (ret == MOTOR_OK) {
+            /* 被驱动器清掉了：重新置 1，下一轮读回确认。 */
+            ret = era_write(self, ERA_REG_MODBUS_ENABLE, 1U);
+        }
+        if ((ret != MOTOR_OK) && (ret != MOTOR_ERR_IO) &&
+            (ret != MOTOR_ERR_TIMEOUT) && (ret != MOTOR_ERR_BUSY) &&
+            (ret != MOTOR_ERR_PROTOCOL)) {
+            return ret;
+        }
+    }
+    return (ret == MOTOR_OK) ? MOTOR_ERR_PROTOCOL : ret;
+}
+
 /* 公共初始化回调只确认总线可用，不提前修改使能或运行状态。 */
 static int era_init_op(struct motor_base *me)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
-    return modbus_bus_is_initialized(self->endpoint.bus) ? MOTOR_OK : MOTOR_ERR_NOT_INITIALIZED;
+    if (!modbus_bus_is_initialized(self->endpoint.bus)) {
+        return MOTOR_ERR_NOT_INITIALIZED;
+    }
+    /* 上电默认 0x00(Modbus 使能)=0，会禁止位置命令(0x78/0x7B)；
+     * 初始化时置 1。总线偶发丢包会让写失败，这里重试并读回确认。
+     * 运行期的掉电/复位同样会把它清回 0，由各命令入口再次确认。 */
+    (void)era_ensure_modbus_enable(self, 5U);
+    return MOTOR_OK;
 }
 static int era_enable(struct motor_base *me)
 {
-    return era_write(container_of(me, struct motor_era, base), ERA_REG_ENABLE, 1U);
+    struct motor_era *self = container_of(me, struct motor_era, base);
+
+    (void)era_ensure_modbus_enable(self, 3U);
+    return era_write(self, ERA_REG_ENABLE, 1U);
 }
 static int era_disable(struct motor_base *me)
 {
@@ -115,8 +166,20 @@ static int era_write_target_velocity(struct motor_era *self, int32_t velocity)
 static int era_stop(struct motor_base *me)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
 
-    return era_write_target_velocity(self, 0);
+    /* 停止属于安全操作，写目标速度 0 幂等；总线被状态轮询占满时单次写会
+     * 偶发超时，这里重试几次，避免 STOP/STOP_ALL 对轴 3 报 0x0009。 */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        ret = era_write_target_velocity(self, 0);
+        if (ret == MOTOR_OK || !(ret == MOTOR_ERR_TIMEOUT ||
+                                 ret == MOTOR_ERR_IO ||
+                                 ret == MOTOR_ERR_PROTOCOL)) {
+            break;
+        }
+    }
+    return ret;
 }
 static int era_status(struct motor_base *me, struct motor_status *status)
 {
@@ -161,25 +224,133 @@ static int era_status(struct motor_base *me, struct motor_status *status)
     *status = next;
     return MOTOR_OK;
 }
+/* 确保 0x02 目标速度非 0。
+ *
+ * 该寄存器是 RAM，上电为 0；速度为 0 时位置命令会被接受但电机不走。
+ * 与 0x00 同理，只看影子缓存不够：设备侧可能被复位清 0，而缓存仍非 0。 */
+static void era_ensure_target_velocity(struct motor_era *self)
+{
+    uint16_t speed = 0U;
+
+    if ((era_read(self, ERA_REG_TARGET_SPEED, &speed) == MOTOR_OK) &&
+        (speed != 0U)) {
+        self->cached_target_velocity = (int32_t)speed;
+        self->cache_valid_fields |= MOTOR_ERA_CACHE_VALID_TARGET_VELOCITY;
+        return;
+    }
+    (void)era_write_target_velocity(self, MOTOR_ERA_DEFAULT_VELOCITY);
+}
+
 /* 时代电机相对位置命令使用手册规定的设备原生位置计数。 */
 static int era_move_relative(struct motor_base *me, int64_t position)
 {
+    struct motor_era *self = container_of(me, struct motor_era, base);
+
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
-    int ret = motor_era_protocol_write_relative_position(container_of(me, struct motor_era, base), (int32_t)position);
-    return ret;
+    /* 驱动器掉电/复位会把 0x00 清 0，那样位置命令会被拒绝；
+     * 命令前确认 Modbus 使能，避免"轴 3 有时不动"。 */
+    (void)era_ensure_modbus_enable(self, 3U);
+    era_ensure_target_velocity(self);
+    return motor_era_protocol_write_relative_position(self, (int32_t)position);
 }
 /* 绝对位置命令使用多圈绝对位置的设备原生单位。 */
 static int era_move_absolute(struct motor_base *me, int64_t position)
 {
+    struct motor_era *self = container_of(me, struct motor_era, base);
+
     if (position < INT32_MIN || position > INT32_MAX) return MOTOR_ERR_RANGE;
-    int ret = motor_era_protocol_write_absolute_position(container_of(me, struct motor_era, base), (int32_t)position);
-    return ret;
+    (void)era_ensure_modbus_enable(self, 3U);
+    era_ensure_target_velocity(self);
+    return motor_era_protocol_write_absolute_position(self, (int32_t)position);
+}
+
+/* 输出角度 -> 电机脉冲计数（按减速比 + 默认电子齿轮 8192 脉冲/圈）。 */
+static int64_t era_degrees_to_counts(const struct motor_era *self, int32_t degrees)
+{
+    int64_t num;
+    int64_t den;
+
+    num = (int64_t)degrees * MOTOR_ERA_PULSES_PER_REV *
+          (int64_t)self->reduction_num;
+    den = 360 * (int64_t)self->reduction_den;
+    if (num >= 0) {
+        num += den / 2;
+    } else {
+        num -= den / 2;
+    }
+    return num / den;
+}
+
+/* 软限位：把 limit_degrees 换算成计数；<=0 或未配减速比时返回 0（不限位）。 */
+static int64_t era_limit_counts(const struct motor_era *self)
+{
+    if (self->limit_degrees <= 0 || self->reduction_num == 0U ||
+        self->reduction_den == 0U) {
+        return 0;
+    }
+    return era_degrees_to_counts(self, self->limit_degrees);
+}
+
+static int era_move_relative_degrees(struct motor_base *me, int32_t degrees)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    int64_t counts;
+    int64_t limit;
+
+    if (self->reduction_num == 0U || self->reduction_den == 0U) {
+        return MOTOR_ERR_RANGE;
+    }
+    limit = era_limit_counts(self);
+    counts = era_degrees_to_counts(self, degrees);
+    if (counts == 0) {
+        return MOTOR_ERR_RANGE;
+    }
+    if (limit > 0) {
+        int32_t pos;
+        int64_t target;
+
+        if (era_read_position(self, &pos) != MOTOR_OK) {
+            return MOTOR_ERR_IO;
+        }
+        target = (int64_t)pos + counts;
+        if (target > limit + MOTOR_ERA_LIMIT_TOLERANCE_COUNTS ||
+            target < -limit - MOTOR_ERA_LIMIT_TOLERANCE_COUNTS) {
+            return MOTOR_ERR_RANGE;
+        }
+    }
+    if (counts < INT32_MIN || counts > INT32_MAX) {
+        return MOTOR_ERR_RANGE;
+    }
+    return era_move_relative(me, counts);
+}
+
+static int era_move_absolute_degrees(struct motor_base *me, int32_t degrees)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    int64_t counts;
+    int64_t limit;
+
+    if (self->reduction_num == 0U || self->reduction_den == 0U) {
+        return MOTOR_ERR_RANGE;
+    }
+    limit = era_limit_counts(self);
+    counts = era_degrees_to_counts(self, degrees);
+    if (limit > 0 && (counts > limit + MOTOR_ERA_LIMIT_TOLERANCE_COUNTS ||
+                      counts < -limit - MOTOR_ERA_LIMIT_TOLERANCE_COUNTS)) {
+        return MOTOR_ERR_RANGE;
+    }
+    if (counts < INT32_MIN || counts > INT32_MAX) {
+        return MOTOR_ERR_RANGE;
+    }
+    return era_move_absolute(me, counts);
 }
 static int era_set_velocity(struct motor_base *me, int32_t velocity)
 {
     struct motor_era *self = container_of(me, struct motor_era, base);
 
     if (velocity < 0 || velocity > 3000) return MOTOR_ERR_RANGE;
+    /* 0x00 被驱动器清 0 时目标速度写入同样会被拒绝。 */
+    (void)era_ensure_modbus_enable(self, 3U);
     return era_write_target_velocity(self, velocity);
 }
 static int era_get_velocity(struct motor_base *me, int32_t *velocity)
@@ -314,6 +485,22 @@ static int motor_era_set_multiturn_zero(struct motor_era *motor)
     return ret;
 }
 
+/* 通信回零：把当前多圈位置设为 0。
+ * 该驱动器 0x06 写响应可能被判 PROTOCOL 而写实际生效，失败时读回位置确认。 */
+static int era_set_zero(struct motor_base *me)
+{
+    struct motor_era *self = container_of(me, struct motor_era, base);
+    int32_t pos;
+    int ret = motor_era_set_multiturn_zero(self);
+
+    if (ret != MOTOR_OK) {
+        if (era_read_position(self, &pos) == MOTOR_OK && pos >= -10 && pos <= 10) {
+            return MOTOR_OK;
+        }
+    }
+    return ret;
+}
+
 static const struct motor_ops era_ops = {
     .capability_mask = MOTOR_CAP_ENABLE | MOTOR_CAP_DISABLE | MOTOR_CAP_STOP,
     .init = era_init_op, .deinit = NULL, .enable = era_enable, .disable = era_disable,
@@ -321,9 +508,13 @@ static const struct motor_ops era_ops = {
 };
 static const struct motor_motion_ops era_motion_ops = {
     .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_MOVE_RELATIVE_DEGREES |
+                       MOTOR_CAP_MOVE_ABSOLUTE_DEGREES |
                        MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION |
                        MOTOR_CAP_HOME,
     .move_relative = era_move_relative, .move_absolute = era_move_absolute,
+    .move_relative_degrees = era_move_relative_degrees,
+    .move_absolute_degrees = era_move_absolute_degrees,
     .set_velocity = era_set_velocity,
     .set_acceleration = era_set_acceleration, .set_deceleration = NULL,
     .home = era_home,
@@ -340,9 +531,11 @@ static const struct motor_feedback_ops era_feedback_ops = {
 };
 static const struct motor_config_ops era_config_ops = {
     .capability_mask = MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                       MOTOR_CAP_SET_ZERO |
                        MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER |
                        MOTOR_CAP_WRITE_PARAMETER,
     .set_mode = era_set_mode, .get_mode = era_get_mode, .save_parameters = era_save,
+    .set_zero = era_set_zero,
     .read_parameter = era_read_parameter, .write_parameter = era_write_parameter,
 };
 

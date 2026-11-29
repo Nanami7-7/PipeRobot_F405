@@ -1,0 +1,24 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "STM32F405 SWD - J-Link (Build + Debug + Flash)",
+            "type": "cortex-debug",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "executable": "${workspaceFolder}/build/Debug/PipeRobot_F405RGT6.elf",
+            "servertype": "jlink",
+            "serverpath": "D:/Program Files/SEGGER/JLink_V932/JLinkGDBServerCL.exe",
+            "device": "STM32F405RG",
+            "interface": "swd",
+            "speed": 1000,
+            "gdbPath": "D:/Arm-none-eabi/bin/arm-none-eabi-gdb.exe",
+            "preLaunchTask": "Build firmware (Debug)",
+            "loadFiles": [
+                "${workspaceFolder}/build/Debug/PipeRobot_F405RGT6.elf"
+            ],
+            "runToEntryPoint": "main",
+            "showDevDebugOutput": "raw"
+        }
+    ]
+}

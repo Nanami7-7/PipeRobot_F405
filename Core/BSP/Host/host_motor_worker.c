@@ -162,15 +162,17 @@ static bool job_is_motion(const struct host_motor_job *job)
     }
 
     switch (job->operation) {
+    case HOST_MOTOR_JOB_ENABLE:
     case HOST_MOTOR_JOB_MOVE_RELATIVE:
     case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
     case HOST_MOTOR_JOB_SET_VELOCITY:
+    case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+    case HOST_MOTOR_JOB_SET_VEHICLE:
         return true;
     case HOST_MOTOR_JOB_NONE:
     case HOST_MOTOR_JOB_DEVICE_INFO:
     case HOST_MOTOR_JOB_HEARTBEAT:
     case HOST_MOTOR_JOB_CLEAR_WATCHDOG:
-    case HOST_MOTOR_JOB_ENABLE:
     case HOST_MOTOR_JOB_DISABLE:
     case HOST_MOTOR_JOB_STOP:
     case HOST_MOTOR_JOB_STOP_ALL:
@@ -187,8 +189,7 @@ static bool cancel_filter_is_valid(
 {
     return filter != NULL &&
            (!filter->match_axis ||
-            (filter->axis >= 1U &&
-             filter->axis <= HOST_MOTOR_JOB_AXIS_COUNT));
+            (filter->axis <= HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT));
 }
 
 static bool job_matches_cancel_filter(
@@ -378,7 +379,8 @@ int host_motor_worker_process_one(struct host_motor_worker *worker)
     }
 
     worker->executing = true;
-    execute_result = host_motor_job_execute(&job, worker->axes, &completion);
+    execute_result = host_motor_job_execute_with_controls(&job, worker->axes, worker->dc, worker->vehicle,
+        worker->now_ms, &completion);
     worker->executing = false;
     if (!completion.valid) {
         return worker_result(worker, HOST_MOTOR_WORKER_ERR_EXECUTION);

@@ -3,8 +3,24 @@
 
 #include <string.h>
 
-/* USART1 的 HAL 回调没有用户上下文，当前工程只绑定一个主机链路实例。 */
-static struct host_transport_stm32 *s_active_adapter;
+/* USART1/USART2 的 HAL 回调没有用户上下文；这里按 UART 实例各维护一个
+ * 活动适配器槽位，支持两条主机链路（USART1 + USART2）。 */
+static struct host_transport_stm32 *s_adapter_usart1;
+static struct host_transport_stm32 *s_adapter_usart2;
+
+static struct host_transport_stm32 *adapter_for_uart(UART_HandleTypeDef *uart)
+{
+    if (uart == NULL) {
+        return NULL;
+    }
+    if (uart->Instance == USART1) {
+        return s_adapter_usart1;
+    }
+    if (uart->Instance == USART2) {
+        return s_adapter_usart2;
+    }
+    return NULL;
+}
 
 /* pump_tx 与 HAL 错误回调可能在任务/中断上下文交错执行。 */
 static uint32_t enter_irq_critical(void)
@@ -92,11 +108,15 @@ int host_transport_stm32_init(struct host_transport_stm32 *adapter,
                               UART_HandleTypeDef *uart,
                               struct host_transport *transport)
 {
+    struct host_transport_stm32 **slot;
+
     if (adapter == NULL || uart == NULL || transport == NULL ||
-        transport->initialized == 0U || uart->Instance != USART1) {
+        transport->initialized == 0U ||
+        (uart->Instance != USART1 && uart->Instance != USART2)) {
         return HOST_TRANSPORT_STM32_ERR_INVALID_ARGUMENT;
     }
-    if (adapter->initialized != 0U || s_active_adapter != NULL) {
+    slot = (uart->Instance == USART1) ? &s_adapter_usart1 : &s_adapter_usart2;
+    if (adapter->initialized != 0U || *slot != NULL) {
         /* 活动适配器不能通过 memset 覆盖；必须先完整 deinit。 */
         return HOST_TRANSPORT_STM32_ERR_ALREADY_BOUND;
     }
@@ -113,7 +133,7 @@ int host_transport_stm32_init(struct host_transport_stm32 *adapter,
     adapter->uart = uart;
     adapter->transport = transport;
     adapter->initialized = 1U;
-    s_active_adapter = adapter;
+    *slot = adapter;
     return HOST_TRANSPORT_STM32_OK;
 }
 
@@ -127,8 +147,10 @@ int host_transport_stm32_deinit(struct host_transport_stm32 *adapter)
 
     uart = adapter->uart;
     /* 先解除回调路由并标记为非活动，再停止 DMA，避免回调访问清理中的对象。 */
-    if (s_active_adapter == adapter) {
-        s_active_adapter = NULL;
+    if (s_adapter_usart1 == adapter) {
+        s_adapter_usart1 = NULL;
+    } else if (s_adapter_usart2 == adapter) {
+        s_adapter_usart2 = NULL;
     }
     adapter->initialized = 0U;
     __DMB();
@@ -291,8 +313,8 @@ int host_transport_stm32_pump_tx(struct host_transport_stm32 *adapter)
 {
     int ret;
     size_t length = 0U;
+    enum host_transport_tx_priority priority;
     HAL_StatusTypeDef status;
-    struct host_transport_queue_status queue_status;
     uint32_t primask;
 
     if (!adapter_is_ready(adapter)) {
@@ -300,50 +322,30 @@ int host_transport_stm32_pump_tx(struct host_transport_stm32 *adapter)
     }
 
     primask = enter_irq_critical();
-    if (adapter->tx_active != 0U) {
+    if (adapter->tx_active != 0U || adapter->tx_pending != 0U) {
         leave_irq_critical(primask);
         return HOST_TRANSPORT_STM32_ERR_TX_BUSY;
     }
 
-    /* 尚未启动的状态帧不能阻塞后来到的响应或安全响应。 */
-    if (adapter->tx_pending != 0U &&
-        adapter->tx_pending_priority == HOST_TRANSPORT_TX_PRIORITY_STATUS) {
-        ret = host_transport_get_queue_status(adapter->transport, &queue_status);
-        if (ret == HOST_TRANSPORT_OK && queue_status.tx_priority_count != 0U) {
-            adapter->tx_pending = 0U;
-            adapter->tx_dma_length = 0U;
-        }
+    /* 先查看但不出队；只有 DMA 真正接受后才提交队首帧。这样 HAL_BUSY
+     * 时诊断分片仍留在专用队列，服务层不会误认为它已经离开适配层。 */
+    ret = host_transport_peek_tx_bytes(
+        adapter->transport,
+        adapter->tx_dma_buffer,
+        sizeof(adapter->tx_dma_buffer),
+        &length,
+        &priority);
+    if (ret == HOST_TRANSPORT_ERR_TX_EMPTY) {
+        leave_irq_critical(primask);
+        return HOST_TRANSPORT_STM32_OK;
     }
-
-    if (adapter->tx_pending == 0U) {
-        ret = host_transport_get_queue_status(adapter->transport, &queue_status);
-        if (ret != HOST_TRANSPORT_OK) {
-            leave_irq_critical(primask);
-            return ret;
-        }
-        ret = host_transport_pop_tx_bytes(
-            adapter->transport,
-            adapter->tx_dma_buffer,
-            sizeof(adapter->tx_dma_buffer),
-            &length);
-        if (ret == HOST_TRANSPORT_ERR_TX_EMPTY) {
-            leave_irq_critical(primask);
-            return HOST_TRANSPORT_STM32_OK;
-        }
-        if (ret != HOST_TRANSPORT_OK) {
-            leave_irq_critical(primask);
-            return ret;
-        }
-        if (length == 0U || length > UINT16_MAX) {
-            leave_irq_critical(primask);
-            return HOST_TRANSPORT_STM32_ERR_UART;
-        }
-        adapter->tx_dma_length = (uint16_t)length;
-        adapter->tx_pending = 1U;
-        adapter->tx_pending_priority =
-            queue_status.tx_priority_count != 0U ?
-            HOST_TRANSPORT_TX_PRIORITY_RESPONSE :
-            HOST_TRANSPORT_TX_PRIORITY_STATUS;
+    if (ret != HOST_TRANSPORT_OK) {
+        leave_irq_critical(primask);
+        return ret;
+    }
+    if (length == 0U || length > UINT16_MAX) {
+        leave_irq_critical(primask);
+        return HOST_TRANSPORT_STM32_ERR_UART;
     }
 
     if (adapter->uart->hdmatx == NULL ||
@@ -353,17 +355,32 @@ int host_transport_stm32_pump_tx(struct host_transport_stm32 *adapter)
         return HOST_TRANSPORT_STM32_ERR_NO_DMA;
     }
 
+    adapter->tx_dma_length = (uint16_t)length;
+    adapter->tx_pending = 1U;
+    adapter->tx_pending_priority = (uint8_t)priority;
     adapter->tx_active = 1U;
     status = HAL_UART_Transmit_DMA(adapter->uart,
                                    adapter->tx_dma_buffer,
                                    adapter->tx_dma_length);
     if (status == HAL_OK) {
+        ret = host_transport_commit_tx_frame(adapter->transport);
+        if (ret != HOST_TRANSPORT_OK) {
+            /* DMA 已经启动而队列提交失败只能记录为适配器错误；不重复
+             * 调用 DMA，等待完成回调后由上层记录该异常。 */
+            adapter->tx_active = 0U;
+            adapter->tx_pending = 0U;
+            leave_irq_critical(primask);
+            return HOST_TRANSPORT_STM32_ERR_UART;
+        }
         adapter->tx_pending = 0U;
         leave_irq_critical(primask);
         return HOST_TRANSPORT_STM32_OK;
     }
 
+    /* HAL_BUSY/错误时队首帧尚未提交，下一次 pump 可以安全重试；这也
+     * 避免诊断分片在 UART 忙时被重复排队或被误当作状态帧丢弃。 */
     adapter->tx_active = 0U;
+    adapter->tx_pending = 0U;
     leave_irq_critical(primask);
     return status == HAL_BUSY ? HOST_TRANSPORT_STM32_ERR_TX_BUSY
                               : HOST_TRANSPORT_STM32_ERR_UART;
@@ -404,36 +421,44 @@ void host_transport_stm32_on_uart_error(
 /* HAL 弱回调的唯一工程实现；按 UART 实例路由到对应传输层。 */
 void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
 {
-    if (huart != NULL && huart->Instance == USART3) {
+    struct host_transport_stm32 *adapter;
+
+    if (huart != NULL && huart->Instance == UART5) {
         BSP_Rs485_OnRxEvent(huart, Size, HAL_UARTEx_GetRxEventType(huart));
         return;
     }
 
-    if (s_active_adapter == NULL || huart != s_active_adapter->uart) {
+    adapter = adapter_for_uart(huart);
+    if (adapter == NULL) {
         return;
     }
 
     host_transport_stm32_on_rx_event(
-        s_active_adapter,
+        adapter,
         Size,
         HAL_UARTEx_GetRxEventType(huart));
 }
 
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
-    if (s_active_adapter != NULL && huart == s_active_adapter->uart) {
-        host_transport_stm32_on_tx_complete(s_active_adapter);
+    struct host_transport_stm32 *adapter = adapter_for_uart(huart);
+
+    if (adapter != NULL) {
+        host_transport_stm32_on_tx_complete(adapter);
     }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
-    if (huart != NULL && huart->Instance == USART3) {
+    struct host_transport_stm32 *adapter;
+
+    if (huart != NULL && huart->Instance == UART5) {
         BSP_Rs485_OnUartError(huart);
         return;
     }
 
-    if (s_active_adapter != NULL && huart == s_active_adapter->uart) {
-        host_transport_stm32_on_uart_error(s_active_adapter);
+    adapter = adapter_for_uart(huart);
+    if (adapter != NULL) {
+        host_transport_stm32_on_uart_error(adapter);
     }
 }

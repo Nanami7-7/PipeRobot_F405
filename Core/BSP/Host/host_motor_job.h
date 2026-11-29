@@ -19,7 +19,22 @@
 extern "C" {
 #endif
 
-#define HOST_MOTOR_JOB_AXIS_COUNT 3U
+#define HOST_MOTOR_JOB_AXIS_COUNT 3U /* physical RS485 axes */
+/* READ_REGISTER 一次最多读的寄存器个数（受 64 字节 payload 限制）。 */
+#define HOST_MOTOR_JOB_MAX_REGISTERS 16U
+
+/*
+ * 运动互锁轴对：轴 2（转台）与轴 3（磨角）共用同一套机械行程，
+ * 两者不允许同时运动。执行器在真正下发运动命令前会读取另一轴状态，
+ * 只要该轴报告 BUSY/RUNNING 就返回 MOTOR_ERR_BUSY（协议结果 0x0006），
+ * 由上位机等待后重试。
+ */
+#define HOST_MOTOR_JOB_INTERLOCK_AXIS_A 2U
+#define HOST_MOTOR_JOB_INTERLOCK_AXIS_B 3U
+
+#define HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT 4U
+#include "dc_motor.h"
+#include "vehicle_drive.h"
 
 enum host_motor_job_operation {
     HOST_MOTOR_JOB_NONE = 0,
@@ -35,7 +50,18 @@ enum host_motor_job_operation {
     HOST_MOTOR_JOB_SET_VELOCITY,
     HOST_MOTOR_JOB_GET_STATUS,
     HOST_MOTOR_JOB_GET_MODE,
-    HOST_MOTOR_JOB_SET_MODE
+    HOST_MOTOR_JOB_SET_MODE,
+    HOST_MOTOR_JOB_SET_POSITION,
+    HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES,
+    HOST_MOTOR_JOB_SET_ZERO,
+    HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES,
+    HOST_MOTOR_JOB_CLEAR_FAULT,
+    HOST_MOTOR_JOB_READ_REGISTER,
+    HOST_MOTOR_JOB_SET_DC_OUTPUT,
+    HOST_MOTOR_JOB_SET_VEHICLE,
+    HOST_MOTOR_JOB_STOP_VEHICLE,
+    HOST_MOTOR_JOB_GET_VEHICLE_STATUS,
+    HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT,
 };
 
 /*
@@ -87,6 +113,15 @@ enum host_motor_job_cancel_reason {
 union host_motor_job_argument {
     int64_t position;
     int32_t velocity;
+    int32_t degrees;
+    struct {
+        uint16_t addresses[HOST_MOTOR_JOB_MAX_REGISTERS];
+        uint8_t count;
+    } read_registers;
+    struct {
+        uint16_t duty_permille;
+        uint8_t mode;
+    } dc_output;
     uint8_t mode;
 };
 
@@ -103,6 +138,13 @@ struct host_motor_job {
     uint8_t command;
     uint8_t axis;
     union host_motor_job_argument argument;
+    uint32_t received_at_ms;
+    bool dc_stop_preexecuted;
+    int dc_stop_result;
+    bool vehicle_generation_valid;
+    uint32_t vehicle_generation;
+    bool safety_generation_valid;
+    uint32_t safety_generation;
 };
 
 struct host_motor_device_info {
@@ -132,6 +174,11 @@ struct host_motor_completion {
 
     /* execute 阶段的公共电机 API 结果。 */
     int motor_result;
+    struct vehicle_drive_snapshot vehicle_status;
+    bool vehicle_status_valid, vehicle_stop_valid;
+    int vehicle_stop_result;
+    struct dc_motor_snapshot dc_status;
+    bool dc_status_valid;
     struct motor_status status;
     bool status_valid;
     bool encoder_position_valid;
@@ -140,10 +187,15 @@ struct host_motor_completion {
     uint32_t mode;
     bool mode_valid;
 
-    /* STOP_ALL 保存每个轴的内部 motor_result，由 complete 统一映射。 */
-    int stop_results[HOST_MOTOR_JOB_AXIS_COUNT];
+    /* READ_REGISTER 批量读回的寄存器值（0xFFFF 表示该地址读失败）。 */
+    uint16_t parameter_values[HOST_MOTOR_JOB_MAX_REGISTERS];
+    uint8_t parameter_count;
+    bool parameters_valid;
 
-    struct host_motor_device_info device_info[HOST_MOTOR_JOB_AXIS_COUNT];
+    /* STOP_ALL 保存每个轴的内部 motor_result，由 complete 统一映射。 */
+    int stop_results[HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT];
+
+    struct host_motor_device_info device_info[HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT];
     uint8_t device_info_count;
 
     /* 状态响应所需的不可变看门狗状态快照。 */
@@ -235,6 +287,17 @@ int host_motor_job_execute(
     const struct host_motor_job *job,
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
     struct host_motor_completion *completion);
+
+int host_motor_job_execute_with_controls(
+    const struct host_motor_job *job,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
+    struct dc_motor *dc, struct vehicle_drive *vehicle, uint32_t now_ms,
+    struct host_motor_completion *completion);
+
+int host_motor_job_execute_with_dc(
+    const struct host_motor_job *job,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
+    struct dc_motor *dc, struct host_motor_completion *completion);
 
 #ifdef __cplusplus
 }

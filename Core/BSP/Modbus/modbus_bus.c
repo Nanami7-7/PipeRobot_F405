@@ -16,28 +16,38 @@
 #include "bsp_rs485_conf.h"
 
 /* 将 libmodbus/底层 UART 的 errno 统一映射为总线层错误码。 */
+/* ---- 临时调试捕获：定位 ERA 0x78/0x01 响应格式问题，用 SWD 读 ---- */
+volatile int32_t g_bus_dbg_errno;        /* 最近一次 map_error 的 errno */
+volatile int32_t g_bus_dbg_ret;          /* 最近一次事务返回码 */
+volatile uint16_t g_bus_dbg_func;        /* 最近一次事务功能码 */
+volatile uint16_t g_bus_dbg_reg;         /* 最近一次事务寄存器地址 */
+volatile uint8_t g_bus_dbg_resp[8];      /* raw 事务失败时已读到的响应字节 */
+volatile int32_t g_bus_dbg_resp_avail;   /* 1 表示 g_bus_dbg_resp 有效 */
+
 static int modbus_bus_map_error(void)
 {
+    int ret;
+
     /*
      * libmodbus 使用独立的错误码空间表示 Modbus 异常和协议错误。
      * 这里统一转换为总线层错误，避免驱动层依赖 libmodbus 的 errno。
      */
+    g_bus_dbg_errno = errno; /* 调试捕获 */
     if (errno == EINVAL) {
-        return MODBUS_BUS_ERR_INVALID;
+        ret = MODBUS_BUS_ERR_INVALID;
+    } else if (errno == ETIMEDOUT) {
+        ret = MODBUS_BUS_ERR_TIMEOUT;
+    } else if (errno == EMBBADCRC || errno == EMBBADDATA || errno == EMBBADEXC ||
+               errno == EMBUNKEXC || errno == EMBBADSLAVE) {
+        ret = MODBUS_BUS_ERR_PROTOCOL;
+    } else if (errno >= EMBXILFUN &&
+               errno < (EMBXILFUN + MODBUS_EXCEPTION_MAX - 1)) {
+        ret = MODBUS_BUS_ERR_DEVICE;
+    } else {
+        ret = MODBUS_BUS_ERR_IO;
     }
-    if (errno == ETIMEDOUT) {
-        return MODBUS_BUS_ERR_TIMEOUT;
-    }
-    if (errno == EMBBADCRC || errno == EMBBADDATA || errno == EMBBADEXC ||
-        errno == EMBUNKEXC || errno == EMBBADSLAVE) {
-        return MODBUS_BUS_ERR_PROTOCOL;
-    }
-    if (errno >= EMBXILFUN &&
-        errno < (EMBXILFUN + MODBUS_EXCEPTION_MAX - 1)) {
-        return MODBUS_BUS_ERR_DEVICE;
-    }
-
-    return MODBUS_BUS_ERR_IO;
+    g_bus_dbg_ret = ret; /* 调试捕获 */
+    return ret;
 }
 /*
  * 标准请求失败后清理 UART 接收残留，保证下一笔事务从干净的帧边界开始。
@@ -235,6 +245,8 @@ int modbus_bus_write_register(struct modbus_bus *bus,
     if (ret == MODBUS_BUS_OK &&
         modbus_write_register(bus->ctx, (int)address, value) < 0) {
         ret = modbus_bus_map_error_after_flush(bus->ctx);
+        g_bus_dbg_func = 0x06U;     /* 调试捕获 */
+        g_bus_dbg_reg = address;    /* 调试捕获 */
     }
 
     modbus_bus_unlock(bus);
@@ -354,12 +366,17 @@ int modbus_bus_raw_transaction(struct modbus_bus *bus,
         if (modbus_send_raw_request(
                 bus->ctx, frame, (int)(request->request_length + 2U)) < 0) {
             ret = modbus_bus_map_error();
+            g_bus_dbg_func = request->function_code; /* 调试捕获 */
+            g_bus_dbg_resp_avail = 0;
         } else {
             int response_length = modbus_receive_confirmation_fixed(
                 bus->ctx, response, (int)request->expected_response_length,
                 request->function_code);
             if (response_length < 0) {
                 ret = modbus_bus_map_error();
+                g_bus_dbg_func = request->function_code; /* 调试捕获 */
+                (void)memcpy(g_bus_dbg_resp, response, sizeof(g_bus_dbg_resp));
+                g_bus_dbg_resp_avail = 1;
             } else if (response_length > (int)request->response_capacity) {
                 ret = MODBUS_BUS_ERR_INVALID;
             } else if (response[1] ==

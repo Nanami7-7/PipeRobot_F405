@@ -1,6 +1,6 @@
 /**
  * @file    bsp_rs485.h
- * @brief   USART3 + 自动收发 TTL-RS485 适配层
+ * @brief   UART5 + 自动收发 TTL-RS485 适配层
  */
 #ifndef BSP_RS485_H
 #define BSP_RS485_H
@@ -20,7 +20,7 @@ enum bsp_rs485_result {
 /**
  * @brief  初始化 RS485 驱动资源并校验串口格式。
  * @note   自动收发芯片不需要软件控制 DE/RE；该函数只创建互斥锁、
- *         接收信号量并确保 USART3 的实际 HAL 配置与请求一致。
+ *         接收信号量并确保 UART5 的实际 HAL 配置与请求一致。
  *         必须在 osKernelInitialize() 之后调用。
  */
 int BSP_Rs485_Init(uint32_t baudrate, char parity,
@@ -40,7 +40,7 @@ void BSP_Rs485_SetTxMode(void);
 int BSP_Rs485_Send(const uint8_t *data, uint16_t len, uint32_t timeout);
 int BSP_Rs485_SendString(const char *str);
 
-/** @brief 设置 USART3 波特率；当前驱动固定支持 19200 8N1。 */
+/** @brief 设置 UART5 波特率；当前驱动固定支持 19200 8N1。 */
 int BSP_Rs485_SetBaud(uint32_t baud);
 
 /**

@@ -23,6 +23,11 @@ static int tx_priority_is_high(enum host_transport_tx_priority priority)
            priority == HOST_TRANSPORT_TX_PRIORITY_SAFETY;
 }
 
+static int tx_priority_is_diagnostic(enum host_transport_tx_priority priority)
+{
+    return priority == HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC;
+}
+
 struct rx_feed_context {
     struct host_transport *transport;
     uint32_t received_at_ms;
@@ -63,12 +68,14 @@ static void tx_queue_push(struct host_transport_tx_slot *queue,
                           size_t *tail,
                           size_t *count,
                           const uint8_t *data,
-                          size_t length)
+                          size_t length,
+                          enum host_transport_tx_priority priority)
 {
     struct host_transport_tx_slot *slot = &queue[*tail];
 
     memcpy(slot->data, data, length);
     slot->length = (uint16_t)length;
+    slot->priority = priority;
     *tail = ring_next(*tail, capacity);
     ++*count;
 }
@@ -228,6 +235,7 @@ int host_transport_enqueue_tx_frame(
         return HOST_TRANSPORT_ERR_NOT_INITIALIZED;
     }
     if (!tx_priority_is_high(priority) &&
+        !tx_priority_is_diagnostic(priority) &&
         priority != HOST_TRANSPORT_TX_PRIORITY_STATUS) {
         return HOST_TRANSPORT_ERR_INVALID_PRIORITY;
     }
@@ -250,7 +258,24 @@ int host_transport_enqueue_tx_frame(
                       &transport->tx_priority_tail,
                       &transport->tx_priority_count,
                       encoded,
-                      encoded_length);
+                      encoded_length,
+                      priority);
+        return HOST_TRANSPORT_OK;
+    }
+
+    if (tx_priority_is_diagnostic(priority)) {
+        if (transport->tx_diagnostic_count >=
+            HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY) {
+            /* 诊断流必须保留当前分片，不能像 STATUS 一样覆盖旧帧。 */
+            return HOST_TRANSPORT_ERR_TX_QUEUE_FULL;
+        }
+        tx_queue_push(transport->tx_diagnostic,
+                      HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY,
+                      &transport->tx_diagnostic_tail,
+                      &transport->tx_diagnostic_count,
+                      encoded,
+                      encoded_length,
+                      priority);
         return HOST_TRANSPORT_OK;
     }
 
@@ -265,7 +290,8 @@ int host_transport_enqueue_tx_frame(
                       &transport->tx_status_tail,
                       &transport->tx_status_count,
                       encoded,
-                      encoded_length);
+                      encoded_length,
+                      priority);
         return HOST_TRANSPORT_STATUS_DROPPED;
     }
 
@@ -274,7 +300,75 @@ int host_transport_enqueue_tx_frame(
                   &transport->tx_status_tail,
                   &transport->tx_status_count,
                   encoded,
-                  encoded_length);
+                  encoded_length,
+                  priority);
+    return HOST_TRANSPORT_OK;
+}
+
+int host_transport_peek_tx_bytes(
+    const struct host_transport *transport,
+    uint8_t *buffer,
+    size_t capacity,
+    size_t *length,
+    enum host_transport_tx_priority *priority)
+{
+    const struct host_transport_tx_slot *slot;
+
+    if (transport == NULL || buffer == NULL || length == NULL ||
+        priority == NULL) {
+        return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
+    }
+    *length = 0U;
+    *priority = HOST_TRANSPORT_TX_PRIORITY_STATUS;
+    if (!transport_is_ready(transport)) {
+        return HOST_TRANSPORT_ERR_NOT_INITIALIZED;
+    }
+
+    if (transport->tx_priority_count != 0U) {
+        slot = &transport->tx_priority[transport->tx_priority_head];
+        *priority = slot->priority;
+    } else if (transport->tx_diagnostic_count != 0U) {
+        slot = &transport->tx_diagnostic[transport->tx_diagnostic_head];
+        *priority = HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC;
+    } else if (transport->tx_status_count != 0U) {
+        slot = &transport->tx_status[transport->tx_status_head];
+        *priority = HOST_TRANSPORT_TX_PRIORITY_STATUS;
+    } else {
+        return HOST_TRANSPORT_ERR_TX_EMPTY;
+    }
+
+    if (capacity < slot->length) {
+        return HOST_TRANSPORT_ERR_BUFFER_TOO_SMALL;
+    }
+    memcpy(buffer, slot->data, slot->length);
+    *length = slot->length;
+    return HOST_TRANSPORT_OK;
+}
+
+int host_transport_commit_tx_frame(struct host_transport *transport)
+{
+    if (transport == NULL) {
+        return HOST_TRANSPORT_ERR_INVALID_ARGUMENT;
+    }
+    if (!transport_is_ready(transport)) {
+        return HOST_TRANSPORT_ERR_NOT_INITIALIZED;
+    }
+
+    if (transport->tx_priority_count != 0U) {
+        transport->tx_priority_head = ring_next(
+            transport->tx_priority_head, HOST_TRANSPORT_TX_PRIORITY_CAPACITY);
+        --transport->tx_priority_count;
+    } else if (transport->tx_diagnostic_count != 0U) {
+        transport->tx_diagnostic_head = ring_next(
+            transport->tx_diagnostic_head, HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY);
+        --transport->tx_diagnostic_count;
+    } else if (transport->tx_status_count != 0U) {
+        transport->tx_status_head = ring_next(
+            transport->tx_status_head, HOST_TRANSPORT_TX_STATUS_CAPACITY);
+        --transport->tx_status_count;
+    } else {
+        return HOST_TRANSPORT_ERR_TX_EMPTY;
+    }
     return HOST_TRANSPORT_OK;
 }
 
@@ -295,6 +389,8 @@ int host_transport_pop_tx_bytes(struct host_transport *transport,
 
     if (transport->tx_priority_count != 0U) {
         slot = &transport->tx_priority[transport->tx_priority_head];
+    } else if (transport->tx_diagnostic_count != 0U) {
+        slot = &transport->tx_diagnostic[transport->tx_diagnostic_head];
     } else if (transport->tx_status_count != 0U) {
         slot = &transport->tx_status[transport->tx_status_head];
     } else {
@@ -310,6 +406,13 @@ int host_transport_pop_tx_bytes(struct host_transport *transport,
                      HOST_TRANSPORT_TX_PRIORITY_CAPACITY,
                      &transport->tx_priority_head,
                      &transport->tx_priority_count,
+                     buffer,
+                     length);
+    } else if (transport->tx_diagnostic_count != 0U) {
+        tx_queue_pop(transport->tx_diagnostic,
+                     HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY,
+                     &transport->tx_diagnostic_head,
+                     &transport->tx_diagnostic_count,
                      buffer,
                      length);
     } else {
@@ -358,6 +461,8 @@ int host_transport_get_queue_status(
     status->last_rx_protocol_error = transport->last_rx_protocol_error;
     status->tx_priority_count = transport->tx_priority_count;
     status->tx_priority_capacity = HOST_TRANSPORT_TX_PRIORITY_CAPACITY;
+    status->tx_diagnostic_count = transport->tx_diagnostic_count;
+    status->tx_diagnostic_capacity = HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY;
     status->tx_status_count = transport->tx_status_count;
     status->tx_status_capacity = HOST_TRANSPORT_TX_STATUS_CAPACITY;
     status->tx_status_dropped_frames = transport->tx_status_dropped_frames;

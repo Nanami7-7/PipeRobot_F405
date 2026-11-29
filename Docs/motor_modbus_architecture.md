@@ -6,9 +6,9 @@
 
 ## 1. 硬件和连接约束
 
-当前工程使用 STM32F405 的 USART3 连接自动收发 TTL 转 RS485 模块：
+当前工程使用 STM32F405 的 UART5 连接自动收发 TTL 转 RS485 模块：
 
-- USART3：TX 为 PB10，RX 为 PB11；
+- UART5：TX 为 PC12，RX 为 PD2；
 - 串口格式：`19200 8N1`，即 19200 bit/s、8 数据位、无校验、1 停止位；
 - RS485 模块自带自动收发方向控制，因此软件不配置、也不切换 DE/RE；
 - 两个 PMC006B6 步进电机和一个 YZ-AIM 时代电机挂在同一条 RS485 总线上；
@@ -33,7 +33,7 @@ Board
                  └── motor_era_protocol
                       └── motor_modbus_endpoint
                            └── modbus_bus
-                                └── libmodbus + USART3 RS485
+                                └── libmodbus + UART5 RS485
 ```
 
 各层职责必须保持清晰：
@@ -470,7 +470,7 @@ struct motor_base
 停止位：1
 ```
 
-RS485 初始化会校验调用参数和当前 USART3 HAL 配置。参数不支持或 HAL 初始化失败时返回错误，不再静默忽略传入的校验位、数据位和停止位参数。
+RS485 初始化会校验调用参数和当前 UART5 HAL 配置。参数不支持或 HAL 初始化失败时返回错误，不再静默忽略传入的校验位、数据位和停止位参数。
 
 自动收发电路负责方向控制，因此：
 
@@ -573,7 +573,7 @@ git checkout <commit-id>
 
 “绝对位置运动”指令表示目标位置是绝对目标，与设备是否安装绝对值编码器无关。例如开环 stepper-1 仍可接受绝对位置目标；它不会因此获得编码器位置或闭环实时速度读取能力。当前开环 profile 不公开闭环反馈接口；闭环 profile 则按显式反馈类型配置分辨率规则和设备扩展能力。位置接口保留控制器原生单位，不在电机驱动中换算成毫米、角度或减速机输出轴单位。掉电后位置保持/回零语义应以实物反馈器类型、固件和手册要求为准，需逐型号实机确认。
 
-两台步进电机和地址为 3 的时代电机共用一个 USART3/RS485 `modbus_bus`，串口格式为 `19200 8N1`。每台 PMC006B6 的 `control_mode`、`feedback_type` 与 `feature_mask` 在 Board 配置中单独声明。公共业务仍使用 `struct motor_base *`；需要 PMC006B6 专属功能时，通过 `motor_stepper_get_extension()` 取得受检扩展句柄。
+两台步进电机和地址为 3 的时代电机共用一个 UART5/RS485 `modbus_bus`，串口格式为 `19200 8N1`。每台 PMC006B6 的 `control_mode`、`feedback_type` 与 `feature_mask` 在 Board 配置中单独声明。公共业务仍使用 `struct motor_base *`；需要 PMC006B6 专属功能时，通过 `motor_stepper_get_extension()` 取得受检扩展句柄。
 
 扩展按系统、基本参数、安全输入、GPIO、闭环、PP/PV profile、模拟量、同步定位、软限位、回零和离线编程分组。未在实例 `feature_mask` 中启用的分组保持空指针；闭环扩展还要求配置为闭环控制并显式启用闭环能力位。各扩展调用仍经过该电机对象锁及共享总线锁，不应直接访问 UART 或绕过 `modbus_bus`。
 

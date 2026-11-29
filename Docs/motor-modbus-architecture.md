@@ -11,7 +11,7 @@
 - PMC006B6 与时代电机的原生单位边界；
 - 时代电机 `0x78` 增量位置和 `0x7B` 绝对位置自定义帧；
 - 固定长度 RTU 响应、异常帧、CRC 和响应字节重排；
-- USART3、自动收发 RS485、19200 8N1、byte timeout 和 response timeout；
+- UART5、自动收发 RS485、19200 8N1、byte timeout 和 response timeout；
 - Board 初始化、失败回滚、构建验证和当前实现边界。
 
 请不要在本文件继续维护旧的 `motor_halt()` 或时代电机专用公开接口示例，以免与当前代码不一致。

@@ -67,7 +67,7 @@ struct host_transport_stm32 {
     uint16_t tx_dma_length;
     volatile uint8_t tx_active;
     volatile uint8_t tx_pending;
-    /* 已从发送队列取出但尚未启动 DMA 的帧优先级。 */
+    /* peek 后待启动 DMA 的帧优先级，仅用于诊断和故障统计。 */
     uint8_t tx_pending_priority;
     volatile uint32_t tx_aborted_count;
 

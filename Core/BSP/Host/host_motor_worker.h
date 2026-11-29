@@ -68,6 +68,9 @@ struct host_motor_worker {
 
     /* 借用句柄；Worker 不负责创建或释放 motor_base。 */
     struct motor_base *axes[HOST_MOTOR_JOB_AXIS_COUNT];
+    struct dc_motor *dc;
+    struct vehicle_drive *vehicle;
+    uint32_t now_ms;
 
     struct host_motor_job normal_jobs[HOST_MOTOR_WORKER_NORMAL_QUEUE_CAPACITY];
     size_t normal_head;

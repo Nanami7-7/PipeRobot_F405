@@ -254,6 +254,8 @@ $motorTaskBody = Get-FunctionBody $freertosSource 'StartMotorControlTask'
 $pollBody = Get-FunctionBody $runtimeSource 'host_runtime_poll'
 $motorStepBody = Get-FunctionBody $runtimeSource 'host_runtime_motor_control_step'
 $asyncInitBody = Get-FunctionBody $runtimeSource 'host_runtime_init_async'
+$initCommonBody = Get-FunctionBody $runtimeSource 'init_common'
+$asyncInitBody = $asyncInitBody + $initCommonBody
 $serviceInitBody = Get-FunctionBody $runtimeSource 'init_service_and_transport'
 
 Assert-True ($hostTaskBody -ne $null) '必须存在 StartHostTask 函数体'
@@ -261,6 +263,7 @@ Assert-True ($motorTaskBody -ne $null) '必须存在 StartMotorControlTask 函�
 Assert-True ($pollBody -ne $null) '必须存在 host_runtime_poll 函数体'
 Assert-True ($motorStepBody -ne $null) '必须存在 host_runtime_motor_control_step 函数体'
 Assert-True ($asyncInitBody -ne $null) '必须存在 host_runtime_init_async 函数体'
+Assert-True ($initCommonBody -ne $null) '必须存在统一运行时初始化核心函数体'
 Assert-True ($serviceInitBody -ne $null) '必须存在统一的 Service/Transport 初始化辅助函数'
 
 Assert-True ($hostTaskBody -match '\bhost_runtime_poll\s*\(') `

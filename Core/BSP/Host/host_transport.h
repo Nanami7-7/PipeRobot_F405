@@ -31,12 +31,15 @@ extern "C" {
 #define HOST_TRANSPORT_RX_FRAME_CAPACITY       8U
 #define HOST_TRANSPORT_TX_PRIORITY_CAPACITY    8U
 #define HOST_TRANSPORT_TX_STATUS_CAPACITY      4U
+#define HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY  1U
 
-/* 发送优先级。响应和安全响应共享一个高优先级 FIFO，均先于状态帧。 */
+/* 发送优先级。响应和安全响应共享高优先级 FIFO；诊断分片使用独立有界槽，
+ * 不参加状态 latest-wins，也不占普通响应保留容量。 */
 enum host_transport_tx_priority {
     HOST_TRANSPORT_TX_PRIORITY_RESPONSE = 0,
     HOST_TRANSPORT_TX_PRIORITY_SAFETY = 1,
-    HOST_TRANSPORT_TX_PRIORITY_STATUS = 2
+    HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC = 2,
+    HOST_TRANSPORT_TX_PRIORITY_STATUS = 3
 };
 
 /*
@@ -70,6 +73,8 @@ struct host_transport_rx_event {
 };
 
 struct host_transport_tx_slot {
+    /* 保留入队时的实际类别；响应和安全帧共用队列，但不能丢失区分。 */
+    enum host_transport_tx_priority priority;
     uint16_t length;
     uint8_t data[HOST_PROTOCOL_MAX_FRAME_SIZE];
 };
@@ -83,6 +88,8 @@ struct host_transport_queue_status {
 
     size_t tx_priority_count;
     size_t tx_priority_capacity;
+    size_t tx_diagnostic_count;
+    size_t tx_diagnostic_capacity;
     size_t tx_status_count;
     size_t tx_status_capacity;
     size_t tx_status_dropped_frames;
@@ -108,6 +115,12 @@ struct host_transport {
     size_t tx_priority_head;
     size_t tx_priority_tail;
     size_t tx_priority_count;
+
+    struct host_transport_tx_slot
+        tx_diagnostic[HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY];
+    size_t tx_diagnostic_head;
+    size_t tx_diagnostic_tail;
+    size_t tx_diagnostic_count;
 
     struct host_transport_tx_slot
         tx_status[HOST_TRANSPORT_TX_STATUS_CAPACITY];
@@ -154,8 +167,9 @@ int host_transport_pop_rx_frame(struct host_transport *transport,
 
 /*
  * 把 frame 立即编码为完整协议帧并复制到 TX 队列。入队后 frame 可立即复用。
- * RESPONSE 和 SAFETY 使用同一个高优先级 FIFO，均先于 STATUS；同一优先级
- * 内保持先进先出。高优先级队列满时不会丢弃旧响应，返回 TX_QUEUE_FULL。
+ * RESPONSE 和 SAFETY 使用同一个高优先级 FIFO，均先于 DIAGNOSTIC 和 STATUS；
+ * DIAGNOSTIC 使用单独的有界 FIFO，满时返回 TX_QUEUE_FULL，不覆盖正在发送的分片；
+ * STATUS 仅允许 latest-wins。高优先级队列满时不会丢弃旧响应，返回 TX_QUEUE_FULL。
  * 状态队列满时丢弃最旧状态帧并接纳新状态帧，返回 STATUS_DROPPED。
  */
 int host_transport_enqueue_tx_frame(
@@ -167,14 +181,31 @@ int host_transport_enqueue_tx_frame(
  * 取出一个完整、已序列化的 TX 帧。一次调用只输出一帧，绝不输出半帧，
  * 因而调用者可以把返回的数据作为一次不可拆分的发送单元交给 DMA/串口层。
  * buffer 容量不足时不出队，返回 BUFFER_TOO_SMALL；没有待发送帧时返回
- * TX_EMPTY。高优先级队列为空后才会取状态队列。
+ * TX_EMPTY。顺序为高优先级响应/安全 FIFO、诊断分片槽、状态队列。
  */
 int host_transport_pop_tx_bytes(struct host_transport *transport,
                                 uint8_t *buffer,
                                 size_t capacity,
                                 size_t *length);
 
-/* 丢弃当前所有待发送状态帧；高优先级响应和安全帧不受影响。 */
+/*
+ * 查看当前最高优先级 TX 帧但不出队。priority 返回实际队列类别，
+ * 可用于 DMA 适配层在启动发送前保持队列帧不被错误丢弃。
+ */
+int host_transport_peek_tx_bytes(
+    const struct host_transport *transport,
+    uint8_t *buffer,
+    size_t capacity,
+    size_t *length,
+    enum host_transport_tx_priority *priority);
+
+/*
+ * 提交 peek_tx_bytes 返回的队首帧。调用者必须在同一非抢占临界区内
+ * 紧接 peek 后调用；该函数只出队，不复制数据。
+ */
+int host_transport_commit_tx_frame(struct host_transport *transport);
+
+/* 丢弃当前所有待发送状态帧；响应、安全帧和诊断分片不受影响。 */
 int host_transport_drop_status_queue(struct host_transport *transport,
                                      size_t *dropped);
 

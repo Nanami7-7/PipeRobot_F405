@@ -73,10 +73,29 @@ static bool command_is_known(uint8_t command)
     case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE:
     case HOST_PROTOCOL_CMD_SET_VELOCITY:
     case HOST_PROTOCOL_CMD_STOP:
+    case HOST_PROTOCOL_CMD_SET_VEHICLE:
+    case HOST_PROTOCOL_CMD_STOP_VEHICLE:
+    case HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS:
+    case HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT:
+    case HOST_PROTOCOL_CMD_SET_DC_OUTPUT:
     case HOST_PROTOCOL_CMD_STOP_ALL:
     case HOST_PROTOCOL_CMD_GET_STATUS:
     case HOST_PROTOCOL_CMD_GET_MODE:
     case HOST_PROTOCOL_CMD_SET_MODE:
+    case HOST_PROTOCOL_CMD_AUX_FORWARD:
+    case HOST_PROTOCOL_CMD_AUX_REVERSE:
+    case HOST_PROTOCOL_CMD_AUX_STOP:
+    case HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET:
+    case HOST_PROTOCOL_CMD_GET_AUX_STATUS:
+    case HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC:
+    case HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC:
+    case HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC:
+    case HOST_PROTOCOL_CMD_SET_POSITION:
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES:
+    case HOST_PROTOCOL_CMD_SET_ZERO:
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES:
+    case HOST_PROTOCOL_CMD_CLEAR_FAULT:
+    case HOST_PROTOCOL_CMD_READ_REGISTER:
         return true;
     default:
         return false;
@@ -94,10 +113,24 @@ static int validate_request_contract(const struct host_protocol_frame *frame)
 
     switch (frame->command) {
     case HOST_PROTOCOL_CMD_GET_DEVICE_INFO:
-        if (frame->axis > 3U) {
+        if (frame->axis > 4U) {
             return HOST_PROTOCOL_ERR_INVALID_AXIS;
         }
         expected_length = 0U;
+        break;
+    case HOST_PROTOCOL_CMD_SET_VEHICLE:
+        if (frame->axis != 0U) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 3U;
+        break;
+    case HOST_PROTOCOL_CMD_STOP_VEHICLE:
+    case HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS:
+    case HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT:
+        if (frame->axis != 0U) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 0U;
+        break;
+    case HOST_PROTOCOL_CMD_SET_DC_OUTPUT:
+        if (frame->axis != 4U) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = HOST_PROTOCOL_DC_OUTPUT_REQUEST_LENGTH;
         break;
     case HOST_PROTOCOL_CMD_HEARTBEAT:
     case HOST_PROTOCOL_CMD_CLEAR_WATCHDOG:
@@ -110,8 +143,15 @@ static int validate_request_contract(const struct host_protocol_frame *frame)
     case HOST_PROTOCOL_CMD_ENABLE:
     case HOST_PROTOCOL_CMD_DISABLE:
     case HOST_PROTOCOL_CMD_STOP:
+        if (frame->axis < 1U || frame->axis > 4U) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 0U;
+        break;
     case HOST_PROTOCOL_CMD_GET_STATUS:
     case HOST_PROTOCOL_CMD_GET_MODE:
+        if (frame->command == HOST_PROTOCOL_CMD_GET_STATUS && frame->axis == 4U) {
+            expected_length = 0U;
+            break;
+        }
         if (!axis_is_single(frame->axis)) {
             return HOST_PROTOCOL_ERR_INVALID_AXIS;
         }
@@ -125,7 +165,7 @@ static int validate_request_contract(const struct host_protocol_frame *frame)
         expected_length = 8U;
         break;
     case HOST_PROTOCOL_CMD_SET_VELOCITY:
-        if (!axis_is_single(frame->axis)) {
+        if (frame->axis < 1U || frame->axis > 4U) {
             return HOST_PROTOCOL_ERR_INVALID_AXIS;
         }
         expected_length = 4U;
@@ -136,6 +176,61 @@ static int validate_request_contract(const struct host_protocol_frame *frame)
         }
         expected_length = 1U;
         break;
+    case HOST_PROTOCOL_CMD_AUX_FORWARD:
+    case HOST_PROTOCOL_CMD_AUX_REVERSE:
+    case HOST_PROTOCOL_CMD_AUX_STOP:
+    case HOST_PROTOCOL_CMD_GET_AUX_STATUS:
+        if (frame->axis != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        }
+        expected_length = 0U;
+        break;
+    case HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC:
+        if (frame->axis != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        }
+        expected_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_GET_REQUEST_LENGTH;
+        break;
+    case HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC:
+        if (frame->axis != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        }
+        expected_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_ACK_REQUEST_LENGTH;
+        break;
+    case HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC:
+        if (frame->axis != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        }
+        expected_length = HOST_PROTOCOL_REBOOT_DIAGNOSTIC_CLEAR_REQUEST_LENGTH;
+        break;
+    case HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET:
+        if (frame->axis != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        }
+        expected_length = HOST_PROTOCOL_CAMERA_LIGHT_SET_REQUEST_LENGTH;
+        break;
+    case HOST_PROTOCOL_CMD_SET_POSITION:
+        if (!axis_is_single(frame->axis)) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 8U;
+        break;
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES:
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES:
+        if (!axis_is_single(frame->axis)) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 4U;
+        break;
+    case HOST_PROTOCOL_CMD_SET_ZERO:
+    case HOST_PROTOCOL_CMD_CLEAR_FAULT:
+        if (!axis_is_single(frame->axis)) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        expected_length = 0U;
+        break;
+    case HOST_PROTOCOL_CMD_READ_REGISTER:
+        if (!axis_is_single(frame->axis)) return HOST_PROTOCOL_ERR_INVALID_AXIS;
+        /* payload = count(1) + count*2 地址；count 1..16。 */
+        if (frame->payload_length < 3U || frame->payload_length > 33U ||
+            ((frame->payload_length - 1U) % 2U) != 0U) {
+            return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        return HOST_PROTOCOL_OK;
     default:
         return HOST_PROTOCOL_ERR_INVALID_COMMAND;
     }
@@ -154,7 +249,7 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
         /* HEARTBEAT 是单向请求，协议不定义对应响应。 */
         return HOST_PROTOCOL_ERR_INVALID_COMMAND;
     }
-    if (frame->payload_length < 2U) {
+    if (frame->payload_length < HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH) {
         return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
     }
 
@@ -175,8 +270,10 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
     case HOST_PROTOCOL_CMD_STOP_ALL:
         /* A STOP_ALL that already started keeps per-axis results. A queued
          * cancellation only returns its cancellation result. */
-        if (frame->payload_length == 8U) {
-            return HOST_PROTOCOL_OK;
+        if ((frame->payload_length == 10U || frame->payload_length == 12U)) {
+            bool all_ok = true;
+            for (unsigned i = 0U; i < (frame->payload_length - 2U) / 2U; ++i) all_ok = all_ok && read_u16_le(frame->payload + 2U + 2U*i) == HOST_PROTOCOL_RESULT_OK;
+            return result == (all_ok ? HOST_PROTOCOL_RESULT_OK : HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK) ? HOST_PROTOCOL_OK : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
         }
         if (frame->payload_length == 2U &&
             (result == HOST_PROTOCOL_RESULT_COMMAND_CANCELLED ||
@@ -185,11 +282,21 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
         }
         return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
     case HOST_PROTOCOL_CMD_GET_STATUS:
-        /* Only a successful response carries a status block. */
+        if (frame->axis == 4U) {
+            return result == HOST_PROTOCOL_RESULT_OK
+                       ? (frame->payload_length == 28U ? HOST_PROTOCOL_OK
+                                                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD)
+                       : (frame->payload_length == 2U ? HOST_PROTOCOL_OK
+                                                      : HOST_PROTOCOL_ERR_INVALID_PAYLOAD);
+        }
+        /* Physical RS485 axes use the legacy 40-byte block. */
         if (result == HOST_PROTOCOL_RESULT_OK) {
-            return frame->payload_length == 40U
-                       ? HOST_PROTOCOL_OK
-                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+            if (frame->axis >= 1U && frame->axis <= 3U) {
+                return frame->payload_length == 40U
+                           ? HOST_PROTOCOL_OK
+                           : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+            }
+            return HOST_PROTOCOL_ERR_INVALID_AXIS;
         }
         return frame->payload_length == 2U
                    ? HOST_PROTOCOL_OK
@@ -204,6 +311,33 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
             return HOST_PROTOCOL_OK;
         }
         return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS:
+        return frame->payload_length == (result == HOST_PROTOCOL_RESULT_OK ? 9U : 2U)
+            ? HOST_PROTOCOL_OK : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_SET_VEHICLE:
+    case HOST_PROTOCOL_CMD_STOP_VEHICLE:
+    case HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT:
+    case HOST_PROTOCOL_CMD_SET_DC_OUTPUT:
+        return frame->payload_length == HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH
+                   ? HOST_PROTOCOL_OK : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_SET_POSITION:
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES:
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES:
+    case HOST_PROTOCOL_CMD_SET_ZERO:
+    case HOST_PROTOCOL_CMD_CLEAR_FAULT:
+        return frame->payload_length == HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH
+                   ? HOST_PROTOCOL_OK
+                   : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_READ_REGISTER:
+        if (frame->payload_length < 4U) {
+            return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        {
+            uint16_t count = read_u16_le(frame->payload + 2U);
+            return frame->payload_length == (uint16_t)(4U + (uint16_t)count * 2U)
+                       ? HOST_PROTOCOL_OK
+                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
     case HOST_PROTOCOL_CMD_CLEAR_WATCHDOG:
     case HOST_PROTOCOL_CMD_ENABLE:
     case HOST_PROTOCOL_CMD_DISABLE:
@@ -211,7 +345,33 @@ static int validate_response_payload(const struct host_protocol_frame *frame)
     case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE:
     case HOST_PROTOCOL_CMD_SET_VELOCITY:
     case HOST_PROTOCOL_CMD_STOP:
-        return frame->payload_length == 2U
+    case HOST_PROTOCOL_CMD_AUX_FORWARD:
+    case HOST_PROTOCOL_CMD_AUX_REVERSE:
+    case HOST_PROTOCOL_CMD_AUX_STOP:
+    case HOST_PROTOCOL_CMD_CAMERA_LIGHT_SET:
+    case HOST_PROTOCOL_CMD_ACK_REBOOT_DIAGNOSTIC:
+    case HOST_PROTOCOL_CMD_CLEAR_REBOOT_DIAGNOSTIC:
+        return frame->payload_length == HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH
+                   ? HOST_PROTOCOL_OK
+                   : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_GET_AUX_STATUS:
+        if (result == HOST_PROTOCOL_RESULT_OK) {
+            return frame->payload_length ==
+                           HOST_PROTOCOL_AUX_STATUS_RESPONSE_LENGTH
+                       ? HOST_PROTOCOL_OK
+                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        return frame->payload_length == HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH
+                   ? HOST_PROTOCOL_OK
+                   : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    case HOST_PROTOCOL_CMD_GET_REBOOT_DIAGNOSTIC:
+        if (result == HOST_PROTOCOL_RESULT_OK) {
+            return frame->payload_length ==
+                           HOST_PROTOCOL_REBOOT_DIAGNOSTIC_RESPONSE_LENGTH
+                       ? HOST_PROTOCOL_OK
+                       : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        }
+        return frame->payload_length == HOST_PROTOCOL_RESULT_PAYLOAD_LENGTH
                    ? HOST_PROTOCOL_OK
                    : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
     default:
@@ -224,12 +384,93 @@ static int validate_status_frame(const struct host_protocol_frame *frame)
     if (frame->command != HOST_PROTOCOL_CMD_GET_STATUS) {
         return HOST_PROTOCOL_ERR_INVALID_COMMAND;
     }
+    if (frame->axis == 4U) {
+        uint8_t output_mode;
+        uint16_t applied_duty;
+        if (frame->payload_length != 28U) return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        uint16_t result = read_u16_le(frame->payload);
+        uint16_t valid = read_u16_le(frame->payload + 2U);
+        uint16_t state_valid = read_u16_le(frame->payload + 4U);
+        uint16_t flags = read_u16_le(frame->payload + 6U);
+        output_mode = frame->payload[24U];
+        applied_duty = read_u16_le(frame->payload + 25U);
+        if ((valid & ~UINT16_C(0x000d)) != 0U ||
+            (state_valid & ~UINT16_C(0x001f)) != 0U ||
+            (flags & ~UINT16_C(0x001f)) != 0U ||
+            output_mode > 3U || applied_duty > 1000U ||
+            ((output_mode == 0U || output_mode == 3U) && applied_duty != 0U) ||
+            frame->payload[27U] != 0U ||
+            read_u32_le(frame->payload + 8U) != 0U ||
+            read_u32_le(frame->payload + 12U) != 0U ||
+            (result != HOST_PROTOCOL_RESULT_OK &&
+             (valid != 0U || state_valid != 0U || flags != 0U ||
+              read_u32_le(frame->payload + 8U) != 0U ||
+              read_u32_le(frame->payload + 16U) != 0U ||
+              read_u32_le(frame->payload + 20U) != 0U ||
+              output_mode != 0U || applied_duty != 0U)))
+            return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+        return HOST_PROTOCOL_OK;
+    }
     if (!axis_is_single(frame->axis)) {
         return HOST_PROTOCOL_ERR_INVALID_AXIS;
     }
     return frame->payload_length == 40U
                ? HOST_PROTOCOL_OK
                : HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+}
+
+static int validate_diagnostic_frame(const struct host_protocol_frame *frame)
+{
+    uint8_t flags;
+    uint16_t stream_id;
+    uint16_t fragment_index;
+    uint16_t fragment_count;
+    uint8_t data_length;
+    bool first;
+    bool last;
+
+    if (frame->command != HOST_PROTOCOL_DIAGNOSTIC_COMMAND) {
+        return HOST_PROTOCOL_ERR_INVALID_COMMAND;
+    }
+    if (frame->axis != 0U) {
+        return HOST_PROTOCOL_ERR_INVALID_AXIS;
+    }
+    if (frame->payload_length < HOST_PROTOCOL_DIAGNOSTIC_MIN_PAYLOAD_LENGTH) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+    if (frame->payload[0] != HOST_PROTOCOL_DIAGNOSTIC_VERSION) {
+        return HOST_PROTOCOL_ERR_INVALID_VERSION;
+    }
+
+    flags = frame->payload[1];
+    if ((flags & (uint8_t)~HOST_PROTOCOL_DIAGNOSTIC_FLAGS_ALLOWED) != 0U) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+    stream_id = read_u16_le(&frame->payload[2]);
+    fragment_index = read_u16_le(&frame->payload[4]);
+    fragment_count = read_u16_le(&frame->payload[6]);
+    if (stream_id == 0U || fragment_count == 0U ||
+        fragment_index >= fragment_count) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+    if (frame->payload[8] != HOST_PROTOCOL_DIAGNOSTIC_RECORD_KIND_EVENT) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+
+    data_length = frame->payload[9];
+    if (data_length > HOST_PROTOCOL_DIAGNOSTIC_FRAGMENT_DATA_MAX ||
+        frame->payload_length !=
+            (uint16_t)(HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH + data_length)) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+
+    first = (flags & HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST) != 0U;
+    last = (flags & HOST_PROTOCOL_DIAGNOSTIC_FLAG_LAST) != 0U;
+    if (first != (fragment_index == 0U) ||
+        last != ((uint32_t)fragment_index + 1U == fragment_count)) {
+        return HOST_PROTOCOL_ERR_INVALID_PAYLOAD;
+    }
+    return HOST_PROTOCOL_OK;
 }
 
 void host_protocol_frame_init(struct host_protocol_frame *frame,
@@ -310,7 +551,7 @@ int host_protocol_validate_frame(const struct host_protocol_frame *frame)
     case HOST_PROTOCOL_TYPE_RESPONSE:
         /* 未知命令响应只回显 result:u16。 */
         if (!command_is_known(frame->command)) {
-            if (frame->axis > 3U) {
+            if (frame->axis > 4U) {
                 return HOST_PROTOCOL_ERR_INVALID_AXIS;
             }
             return frame->payload_length == 2U
@@ -324,6 +565,8 @@ int host_protocol_validate_frame(const struct host_protocol_frame *frame)
             return HOST_PROTOCOL_ERR_INVALID_COMMAND;
         }
         return validate_status_frame(frame);
+    case HOST_PROTOCOL_TYPE_DIAGNOSTIC:
+        return validate_diagnostic_frame(frame);
     default:
         return HOST_PROTOCOL_ERR_INVALID_TYPE;
     }

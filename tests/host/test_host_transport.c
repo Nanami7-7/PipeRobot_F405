@@ -70,6 +70,27 @@ static int make_status(struct host_protocol_frame *frame,
     return host_protocol_validate_frame(frame) == HOST_PROTOCOL_OK ? 0 : 1;
 }
 
+static int make_diagnostic(struct host_protocol_frame *frame,
+                           uint16_t sequence,
+                           uint8_t marker)
+{
+    host_protocol_frame_init(frame,
+                             HOST_PROTOCOL_TYPE_DIAGNOSTIC,
+                             sequence,
+                             HOST_PROTOCOL_DIAGNOSTIC_COMMAND,
+                             0U);
+    frame->payload_length = HOST_PROTOCOL_DIAGNOSTIC_HEADER_LENGTH;
+    memset(frame->payload, 0, frame->payload_length);
+    frame->payload[0] = HOST_PROTOCOL_DIAGNOSTIC_VERSION;
+    frame->payload[1] = (uint8_t)(HOST_PROTOCOL_DIAGNOSTIC_FLAG_FIRST |
+                                  HOST_PROTOCOL_DIAGNOSTIC_FLAG_LAST);
+    frame->payload[2] = marker;
+    frame->payload[6] = 1U;
+    frame->payload[8] = HOST_PROTOCOL_DIAGNOSTIC_RECORD_KIND_EVENT;
+    frame->payload[9] = 0U;
+    return host_protocol_validate_frame(frame) == HOST_PROTOCOL_OK ? 0 : 1;
+}
+
 static int frames_equal(const struct host_protocol_frame *left,
                         const struct host_protocol_frame *right)
 {
@@ -389,6 +410,189 @@ static int test_tx_priority_and_no_interleaving(void)
     return 0;
 }
 
+static int test_diagnostic_slot_isolated_from_status_and_high_priority(void)
+{
+    struct host_transport transport;
+    struct host_protocol_frame response;
+    struct host_protocol_frame safety;
+    struct host_protocol_frame diagnostic;
+    struct host_protocol_frame status;
+    struct host_transport_queue_status queue_status;
+    size_t dropped = 0U;
+    size_t index;
+
+    CHECK(make_response(&response, 60U, HOST_PROTOCOL_CMD_ENABLE, 1U,
+                        HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(make_response(&safety, 61U, HOST_PROTOCOL_CMD_STOP, 1U,
+                        HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(make_diagnostic(&diagnostic, 62U, 0xD2U) == 0);
+    CHECK(make_status(&status, 70U, 1U, 0x70U) == 0);
+    CHECK(host_transport_init(&transport) == HOST_TRANSPORT_OK);
+
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport, &diagnostic,
+              HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC) == HOST_TRANSPORT_OK);
+    diagnostic.sequence = 63U;
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport, &diagnostic,
+              HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC) ==
+          HOST_TRANSPORT_ERR_TX_QUEUE_FULL);
+
+    for (index = 0U; index < HOST_TRANSPORT_TX_STATUS_CAPACITY; ++index) {
+        status.sequence = (uint16_t)(70U + index);
+        status.payload[0] = (uint8_t)index;
+        CHECK(host_transport_enqueue_tx_frame(
+                  &transport, &status,
+                  HOST_TRANSPORT_TX_PRIORITY_STATUS) == HOST_TRANSPORT_OK);
+    }
+    status.sequence = 75U;
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport, &status, HOST_TRANSPORT_TX_PRIORITY_STATUS) ==
+          HOST_TRANSPORT_STATUS_DROPPED);
+
+    CHECK(host_transport_get_queue_status(&transport, &queue_status) ==
+          HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_diagnostic_count == 1U);
+    CHECK(queue_status.tx_diagnostic_capacity ==
+          HOST_TRANSPORT_TX_DIAGNOSTIC_CAPACITY);
+    CHECK(queue_status.tx_status_count == HOST_TRANSPORT_TX_STATUS_CAPACITY);
+
+    /* High-priority response/safety frames remain ahead of the diagnostic
+     * slot; STATUS pressure cannot evict the diagnostic fragment. */
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport, &response, HOST_TRANSPORT_TX_PRIORITY_RESPONSE) ==
+          HOST_TRANSPORT_OK);
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport, &safety, HOST_TRANSPORT_TX_PRIORITY_SAFETY) ==
+          HOST_TRANSPORT_OK);
+    CHECK(pop_and_compare_wire(&transport, &response) == 0);
+    CHECK(pop_and_compare_wire(&transport, &safety) == 0);
+    diagnostic.sequence = 62U;
+    CHECK(pop_and_compare_wire(&transport, &diagnostic) == 0);
+
+    CHECK(host_transport_drop_status_queue(&transport, &dropped) ==
+          HOST_TRANSPORT_OK);
+    CHECK(dropped == HOST_TRANSPORT_TX_STATUS_CAPACITY);
+    CHECK(host_transport_get_queue_status(&transport, &queue_status) ==
+          HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_diagnostic_count == 0U);
+    CHECK(queue_status.tx_status_count == 0U);
+    return 0;
+}
+
+static int test_tx_peek_commit_preserves_priority_and_counts(void)
+{
+    struct host_transport transport;
+    struct host_protocol_frame response;
+    struct host_protocol_frame safety;
+    struct host_protocol_frame diagnostic;
+    struct host_protocol_frame status;
+    struct host_transport_queue_status queue_status;
+    enum host_transport_tx_priority priority;
+    uint8_t peeked[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    uint8_t expected[HOST_PROTOCOL_MAX_FRAME_SIZE];
+    size_t peeked_length = 0U;
+    size_t expected_length = 0U;
+
+    CHECK(make_response(&response,
+                        70U,
+                        HOST_PROTOCOL_CMD_ENABLE,
+                        1U,
+                        HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(make_response(&safety,
+                        73U,
+                        HOST_PROTOCOL_CMD_STOP,
+                        1U,
+                        HOST_PROTOCOL_RESULT_OK) == 0);
+    CHECK(make_diagnostic(&diagnostic, 71U, 0xA5U) == 0);
+    CHECK(make_status(&status, 72U, 1U, 0x5AU) == 0);
+    CHECK(host_transport_init(&transport) == HOST_TRANSPORT_OK);
+
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport,
+              &diagnostic,
+              HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport,
+              &status,
+              HOST_TRANSPORT_TX_PRIORITY_STATUS) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_get_queue_status(&transport, &queue_status) ==
+          HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_diagnostic_count == 1U);
+    CHECK(queue_status.tx_status_count == 1U);
+
+    CHECK(encode_frame(&diagnostic, expected, sizeof(expected),
+                       &expected_length) == HOST_PROTOCOL_OK);
+    CHECK(host_transport_peek_tx_bytes(&transport,
+                                       peeked,
+                                       sizeof(peeked),
+                                       &peeked_length,
+                                       &priority) == HOST_TRANSPORT_OK);
+    CHECK(priority == HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC);
+    CHECK(peeked_length == expected_length);
+    CHECK(memcmp(peeked, expected, expected_length) == 0);
+    CHECK(host_transport_get_queue_status(&transport, &queue_status) ==
+          HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_diagnostic_count == 1U);
+    CHECK(queue_status.tx_status_count == 1U);
+
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport,
+              &response,
+              HOST_TRANSPORT_TX_PRIORITY_RESPONSE) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_enqueue_tx_frame(
+              &transport,
+              &safety,
+              HOST_TRANSPORT_TX_PRIORITY_SAFETY) == HOST_TRANSPORT_OK);
+    CHECK(encode_frame(&response, expected, sizeof(expected),
+                       &expected_length) == HOST_PROTOCOL_OK);
+    CHECK(host_transport_peek_tx_bytes(&transport,
+                                       peeked,
+                                       sizeof(peeked),
+                                       &peeked_length,
+                                       &priority) == HOST_TRANSPORT_OK);
+    CHECK(priority == HOST_TRANSPORT_TX_PRIORITY_RESPONSE);
+    CHECK(peeked_length == expected_length);
+    CHECK(memcmp(peeked, expected, expected_length) == 0);
+    CHECK(host_transport_commit_tx_frame(&transport) == HOST_TRANSPORT_OK);
+
+    /* SAFETY 与 RESPONSE 共用高优先级 FIFO，但 peek 必须保留真实类别。 */
+    CHECK(encode_frame(&safety, expected, sizeof(expected),
+                       &expected_length) == HOST_PROTOCOL_OK);
+    CHECK(host_transport_peek_tx_bytes(&transport,
+                                       peeked,
+                                       sizeof(peeked),
+                                       &peeked_length,
+                                       &priority) == HOST_TRANSPORT_OK);
+    CHECK(priority == HOST_TRANSPORT_TX_PRIORITY_SAFETY);
+    CHECK(peeked_length == expected_length);
+    CHECK(memcmp(peeked, expected, expected_length) == 0);
+    CHECK(host_transport_commit_tx_frame(&transport) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_get_queue_status(&transport, &queue_status) ==
+          HOST_TRANSPORT_OK);
+    CHECK(queue_status.tx_priority_count == 0U);
+    CHECK(queue_status.tx_diagnostic_count == 1U);
+    CHECK(queue_status.tx_status_count == 1U);
+
+    CHECK(host_transport_peek_tx_bytes(&transport,
+                                       peeked,
+                                       sizeof(peeked),
+                                       &peeked_length,
+                                       &priority) == HOST_TRANSPORT_OK);
+    CHECK(priority == HOST_TRANSPORT_TX_PRIORITY_DIAGNOSTIC);
+    CHECK(host_transport_commit_tx_frame(&transport) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_peek_tx_bytes(&transport,
+                                       peeked,
+                                       sizeof(peeked),
+                                       &peeked_length,
+                                       &priority) == HOST_TRANSPORT_OK);
+    CHECK(priority == HOST_TRANSPORT_TX_PRIORITY_STATUS);
+    CHECK(host_transport_commit_tx_frame(&transport) == HOST_TRANSPORT_OK);
+    CHECK(host_transport_commit_tx_frame(&transport) ==
+          HOST_TRANSPORT_ERR_TX_EMPTY);
+    return 0;
+}
+
 static int test_tx_full_and_status_drop_policy(void)
 {
     struct host_transport transport;
@@ -465,6 +669,8 @@ int main(void)
     CHECK(test_bad_crc_does_not_create_event() == 0);
     CHECK(test_rx_queue_full_is_bounded() == 0);
     CHECK(test_tx_priority_and_no_interleaving() == 0);
+    CHECK(test_diagnostic_slot_isolated_from_status_and_high_priority() == 0);
+    CHECK(test_tx_peek_commit_preserves_priority_and_counts() == 0);
     CHECK(test_tx_full_and_status_drop_policy() == 0);
     puts("host transport tests passed");
     return 0;

@@ -17,11 +17,15 @@
   */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
+#include <stdint.h>
+
 #include "main.h"
 #include "cmsis_os.h"
 #include "tim.h"
 #include "usart.h"
 #include "gpio.h"
+#include "spi.h"
+#include "board_services.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -65,6 +69,17 @@ void MX_FREERTOS_Init(void);
   * @brief  The application entry point.
   * @retval int
   */
+/*
+ * 启动期各初始化结果；INT32_MIN 表示该阶段尚未执行，0 表示成功。
+ * 这三处失败按设计是"可容忍降级"（不 Error_Handler），但此前用 (void) 静默丢弃，
+ * 导致"存储初始化失败 → 诊断永久 NOT_CONFIGURED"这类问题完全不可观测。
+ * 现在记录到全局量，可经 J-Link / 诊断查询直接读取。
+ * （本次 C8/JEDEC 排查正是靠 last_error 才区分出 -5 与 -6，此改动延续同一思路。）
+ */
+volatile int32_t g_boot_init_result[3] = {
+    INT32_MIN, INT32_MIN, INT32_MIN
+};   /* [0]=early [1]=reset_capture [2]=storage */
+
 int main(void)
 {
 
@@ -74,8 +89,13 @@ int main(void)
 
   /* MCU Configuration--------------------------------------------------------*/
 
+  /* Initialize only the capture callback wiring before touching RCC reset flags. */
+  g_boot_init_result[0] = (int32_t)board_services_early_init();
+
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
   HAL_Init();
+  /* Capture RCC->CSR before SystemClock_Config or another subsystem can clear it. */
+  g_boot_init_result[1] = (int32_t)board_services_capture_reset();
 
   /* USER CODE BEGIN Init */
 
@@ -90,10 +110,21 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  /* Configure PA8/PC6/PC7 only after forcing all three outputs low. */
+  if (board_services_init_aux_io() != BOARD_SERVICES_OK)
+  {
+    Error_Handler();
+  }
+  MX_SPI2_Init();
+  /* CubeMX software mapping (physical board continuity still unverified). */
+  /* Probe only; no startup erase. Missing/unknown JEDEC safely disables diagnostics. */
+  /* W25Q64 initialization and all diagnostics I/O belong to HostStorageTask. */
   MX_TIM3_Init();
+  MX_TIM4_Init();
   MX_UART4_Init();
   MX_UART5_Init();
   MX_USART1_UART_Init();
+  MX_USART2_UART_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
 

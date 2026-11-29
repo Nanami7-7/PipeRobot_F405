@@ -56,6 +56,24 @@ static enum host_motor_job_operation operation_for_command(uint8_t command)
         return HOST_MOTOR_JOB_GET_MODE;
     case HOST_PROTOCOL_CMD_SET_MODE:
         return HOST_MOTOR_JOB_SET_MODE;
+    case HOST_PROTOCOL_CMD_SET_POSITION:
+        return HOST_MOTOR_JOB_SET_POSITION;
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES:
+        return HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES;
+    case HOST_PROTOCOL_CMD_SET_ZERO:
+        return HOST_MOTOR_JOB_SET_ZERO;
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES:
+        return HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES;
+    case HOST_PROTOCOL_CMD_CLEAR_FAULT:
+        return HOST_MOTOR_JOB_CLEAR_FAULT;
+    case HOST_PROTOCOL_CMD_READ_REGISTER:
+        return HOST_MOTOR_JOB_READ_REGISTER;
+    case HOST_PROTOCOL_CMD_SET_VEHICLE: return HOST_MOTOR_JOB_SET_VEHICLE;
+    case HOST_PROTOCOL_CMD_STOP_VEHICLE: return HOST_MOTOR_JOB_STOP_VEHICLE;
+    case HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS: return HOST_MOTOR_JOB_GET_VEHICLE_STATUS;
+    case HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT: return HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT;
+    case HOST_PROTOCOL_CMD_SET_DC_OUTPUT:
+        return HOST_MOTOR_JOB_SET_DC_OUTPUT;
     default:
         return HOST_MOTOR_JOB_NONE;
     }
@@ -64,10 +82,18 @@ static enum host_motor_job_operation operation_for_command(uint8_t command)
 static bool command_requires_heartbeat(uint8_t command)
 {
     switch (command) {
+    case HOST_PROTOCOL_CMD_SET_VEHICLE:
+    case HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT:
     case HOST_PROTOCOL_CMD_ENABLE:
+    case HOST_PROTOCOL_CMD_CLEAR_FAULT:
     case HOST_PROTOCOL_CMD_SET_MODE:
     case HOST_PROTOCOL_CMD_SET_VELOCITY:
+    case HOST_PROTOCOL_CMD_SET_DC_OUTPUT:
+    case HOST_PROTOCOL_CMD_SET_POSITION:
     case HOST_PROTOCOL_CMD_MOVE_RELATIVE:
+    case HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES:
+    case HOST_PROTOCOL_CMD_SET_ZERO:
+    case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES:
     case HOST_PROTOCOL_CMD_MOVE_ABSOLUTE:
         return true;
     default:
@@ -199,6 +225,67 @@ static int response_set_result_u8(struct host_protocol_frame *response,
     return ret;
 }
 
+static int response_set_result_u16(struct host_protocol_frame *response,
+                                   uint16_t result,
+                                   uint16_t value)
+{
+    int ret;
+
+    if (response == NULL) {
+        return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
+    }
+    if (result != HOST_PROTOCOL_RESULT_OK) {
+        return response_set_result(response, result);
+    }
+
+    response->payload_length = 4U;
+    ret = host_protocol_payload_write_u16(response->payload,
+                                          response->payload_length,
+                                          0U, result);
+    if (ret == HOST_PROTOCOL_OK) {
+        ret = host_protocol_payload_write_u16(response->payload,
+                                              response->payload_length,
+                                              2U, value);
+    }
+    return ret;
+}
+
+static uint16_t completion_result(
+    const struct host_motor_completion *completion);
+
+static int build_read_registers_response(
+    const struct host_motor_completion *completion,
+    struct host_protocol_frame *response)
+{
+    uint8_t count;
+    uint16_t i;
+    int ret;
+
+    if (completion == NULL || response == NULL) {
+        return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
+    }
+    if (!completion->parameters_valid) {
+        return response_set_result(response, completion_result(completion));
+    }
+
+    count = completion->parameter_count;
+    response->payload_length = (uint16_t)(4U + (uint16_t)count * 2U);
+    ret = host_protocol_payload_write_u16(response->payload,
+                                          response->payload_length, 0U,
+                                          HOST_PROTOCOL_RESULT_OK);
+    if (ret == HOST_PROTOCOL_OK) {
+        ret = host_protocol_payload_write_u16(response->payload,
+                                              response->payload_length, 2U,
+                                              count);
+    }
+    for (i = 0U; ret == HOST_PROTOCOL_OK && i < count; ++i) {
+        ret = host_protocol_payload_write_u16(
+            response->payload, response->payload_length,
+            (uint16_t)(4U + i * 2U), completion->parameter_values[i]);
+    }
+    return ret;
+}
+
 static int finish_response(struct host_protocol_frame *response,
                            bool *has_response)
 {
@@ -245,7 +332,7 @@ static int build_device_info_response(
         return response_set_result(response, completion_result(completion));
     }
     if (completion->device_info_count == 0U ||
-        completion->device_info_count > HOST_DISPATCH_AXIS_COUNT) {
+        completion->device_info_count > HOST_DISPATCH_LOGICAL_AXIS_COUNT) {
         return response_set_result(response,
                                    HOST_PROTOCOL_RESULT_PROTOCOL);
     }
@@ -382,6 +469,33 @@ static int build_status_response(
         return response_set_result(response, completion_result(completion));
     }
 
+    if (completion->axis == 4U) {
+        const struct dc_motor_snapshot *dc = &completion->dc_status;
+        uint16_t valid = 0U;
+        uint16_t state_valid = dc->state_valid;
+        uint16_t state_flags = dc->state_flags;
+        uint32_t voltage = (dc->valid_fields & DC_MOTOR_VALID_VOLTAGE) != 0U
+                               ? dc->voltage_mV : 0U;
+        uint32_t fault = (dc->valid_fields & DC_MOTOR_VALID_FAULT) != 0U
+                             ? dc->fault_code : 0U;
+        if ((dc->valid_fields & DC_MOTOR_VALID_VOLTAGE) != 0U) valid |= 0x0004U;
+        if ((dc->valid_fields & DC_MOTOR_VALID_FAULT) != 0U) valid |= 0x0008U;
+        response->payload_length = 28U;
+        memset(response->payload, 0, response->payload_length);
+        (void)host_protocol_payload_write_u16(response->payload, 28U, 0U,
+                                               HOST_PROTOCOL_RESULT_OK);
+        (void)host_protocol_payload_write_u16(response->payload, 28U, 2U, valid);
+        (void)host_protocol_payload_write_u16(response->payload, 28U, 4U, state_valid);
+        (void)host_protocol_payload_write_u16(response->payload, 28U, 6U, state_flags);
+        (void)host_protocol_payload_write_u32(response->payload, 28U, 16U, voltage);
+        (void)host_protocol_payload_write_u32(response->payload, 28U, 20U, fault);
+        response->payload[24U] = dc->output_mode;
+        (void)host_protocol_payload_write_u16(response->payload, 28U, 25U,
+                                               dc->applied_duty_permille);
+        response->payload[27U] = 0U;
+        return HOST_PROTOCOL_OK;
+    }
+
     memset(&snapshot, 0, sizeof(snapshot));
     snapshot.result = completion_result(completion);
     if (completion->status_valid) {
@@ -405,7 +519,7 @@ static int build_stop_all_response(
     const struct host_motor_completion *completion,
     struct host_protocol_frame *response)
 {
-    uint16_t axis_results[HOST_DISPATCH_AXIS_COUNT];
+    uint16_t axis_results[HOST_DISPATCH_LOGICAL_AXIS_COUNT];
     uint16_t overall = HOST_PROTOCOL_RESULT_OK;
     uint8_t axis;
     int ret;
@@ -414,27 +528,28 @@ static int build_stop_all_response(
         return HOST_PROTOCOL_ERR_INVALID_ARGUMENT;
     }
 
-    for (axis = 0U; axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+    for (axis = 0U; axis < HOST_DISPATCH_LOGICAL_AXIS_COUNT; ++axis) {
         axis_results[axis] = host_motor_job_map_motor_result(completion->stop_results[axis]);
         if (axis_results[axis] != HOST_PROTOCOL_RESULT_OK) {
             overall = HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK;
         }
     }
-    if (completion->protocol_result_valid &&
-        completion->protocol_result != HOST_PROTOCOL_RESULT_OK) {
-        overall = completion->protocol_result;
-    }
 
-    response->payload_length = 8U;
+    if (completion->vehicle_stop_valid && completion->vehicle_stop_result != MOTOR_OK)
+        overall = HOST_PROTOCOL_RESULT_MULTI_AXIS_NOT_ALL_OK;
+    response->payload_length = completion->vehicle_stop_valid ? 12U : 10U;
     ret = host_protocol_payload_write_u16(response->payload,
                                           response->payload_length,
                                           0U, overall);
     for (axis = 0U; ret == HOST_PROTOCOL_OK &&
-                    axis < HOST_DISPATCH_AXIS_COUNT; ++axis) {
+                    axis < HOST_DISPATCH_LOGICAL_AXIS_COUNT; ++axis) {
         ret = host_protocol_payload_write_u16(
             response->payload, response->payload_length,
             (uint16_t)((axis + 1U) * 2U), axis_results[axis]);
     }
+    if (ret == HOST_PROTOCOL_OK && completion->vehicle_stop_valid)
+        ret = host_protocol_payload_write_u16(response->payload, response->payload_length, 10,
+            host_motor_job_map_motor_result(completion->vehicle_stop_result));
     return ret;
 }
 
@@ -462,6 +577,9 @@ void host_dispatch_init(
     dispatch->device_info[2].position_unit =
         HOST_DISPATCH_POSITION_UNIT_YZ_AIM_NATIVE;
     dispatch->device_info[2].velocity_unit = HOST_DISPATCH_VELOCITY_UNIT_RPM;
+    dispatch->device_info[3].device_type = 3U;
+    dispatch->device_info[3].position_unit = 0U;
+    dispatch->device_info[3].velocity_unit = 3U;
 }
 
 int host_dispatch_prepare(
@@ -542,7 +660,7 @@ int host_dispatch_prepare(
 
     if (operation == HOST_MOTOR_JOB_DEVICE_INFO) {
         uint8_t count = request->axis == HOST_DISPATCH_BROADCAST_AXIS
-                            ? (uint8_t)HOST_DISPATCH_AXIS_COUNT
+                            ? (uint8_t)HOST_DISPATCH_LOGICAL_AXIS_COUNT
                             : 1U;
         uint8_t first_axis = request->axis == HOST_DISPATCH_BROADCAST_AXIS
                                  ? 1U
@@ -576,6 +694,24 @@ int host_dispatch_prepare(
         }
         job->valid = true;
         *needs_execution = true;
+        return HOST_PROTOCOL_OK;
+    }
+
+    if (operation >= HOST_MOTOR_JOB_SET_VEHICLE && operation <= HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT) {
+        if (dispatch->vehicle != NULL) {
+            job->vehicle_generation_valid = true;
+            job->vehicle_generation = dispatch->vehicle->safety_generation;
+        }
+        result = watchdog_gate(dispatch, request->command);
+        if (result == HOST_PROTOCOL_RESULT_OK && operation == HOST_MOTOR_JOB_SET_VEHICLE) {
+            job->argument.dc_output.mode = request->payload[0];
+            (void)host_protocol_payload_read_u16(request->payload, request->payload_length, 1,
+                                                &job->argument.dc_output.duty_permille);
+            if ((job->argument.dc_output.mode != 1 && job->argument.dc_output.mode != 2) ||
+                job->argument.dc_output.duty_permille > 1000) result = HOST_PROTOCOL_RESULT_RANGE;
+        }
+        if (result != HOST_PROTOCOL_RESULT_OK) completion_set_protocol_result(completion, result);
+        else { job->valid = true; *needs_execution = true; }
         return HOST_PROTOCOL_OK;
     }
 
@@ -620,14 +756,115 @@ int host_dispatch_prepare(
                 completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
             return HOST_PROTOCOL_OK;
         }
+    } else if (operation == HOST_MOTOR_JOB_SET_DC_OUTPUT) {
+        if (request->axis != 4U ||
+            host_protocol_payload_read_u8(request->payload,
+                request->payload_length, 0U,
+                &job->argument.dc_output.mode) != HOST_PROTOCOL_OK ||
+            host_protocol_payload_read_u16(request->payload,
+                request->payload_length, 1U,
+                &job->argument.dc_output.duty_permille) != HOST_PROTOCOL_OK) {
+            completion_set_protocol_result(completion,
+                HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+            return HOST_PROTOCOL_OK;
+        }
+        /* 不驱动模式（COAST/BRAKE）的占空比由 dc_motor 内部忽略。 */
+        if (job->argument.dc_output.mode > DC_MOTOR_OUTPUT_BRAKE ||
+            job->argument.dc_output.duty_permille > DC_MOTOR_MAX_DUTY_PERMILLE) {
+            completion_set_protocol_result(completion,
+                HOST_PROTOCOL_RESULT_RANGE);
+            return HOST_PROTOCOL_OK;
+        }
+    } else if (operation == HOST_MOTOR_JOB_SET_POSITION) {
+        /* 零位对齐允许位置 0，因此这里不做 0 值范围拦截。 */
+        if (host_protocol_payload_read_i64(request->payload,
+                                           request->payload_length,
+                                           0U,
+                                           &job->argument.position) !=
+            HOST_PROTOCOL_OK) {
+            completion_set_protocol_result(
+                completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+            return HOST_PROTOCOL_OK;
+        }
+    } else if (operation == HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES) {
+        if (host_protocol_payload_read_i32(request->payload,
+                                           request->payload_length,
+                                           0U,
+                                           &job->argument.degrees) !=
+            HOST_PROTOCOL_OK) {
+            completion_set_protocol_result(
+                completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+            return HOST_PROTOCOL_OK;
+        }
+    } else if (operation == HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES) {
+        if (host_protocol_payload_read_i32(request->payload,
+                                           request->payload_length,
+                                           0U,
+                                           &job->argument.degrees) !=
+            HOST_PROTOCOL_OK) {
+            completion_set_protocol_result(
+                completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+            return HOST_PROTOCOL_OK;
+        }
+    } else if (operation == HOST_MOTOR_JOB_READ_REGISTER) {
+        uint8_t count = 0U;
+        uint8_t i;
+
+        if (host_protocol_payload_read_u8(request->payload,
+                                          request->payload_length,
+                                          0U, &count) != HOST_PROTOCOL_OK ||
+            count == 0U || count > HOST_MOTOR_JOB_MAX_REGISTERS) {
+            completion_set_protocol_result(
+                completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+            return HOST_PROTOCOL_OK;
+        }
+        for (i = 0U; i < count; ++i) {
+            if (host_protocol_payload_read_u16(
+                    request->payload, request->payload_length,
+                    (uint16_t)(1U + (uint16_t)i * 2U),
+                    &job->argument.read_registers.addresses[i]) !=
+                HOST_PROTOCOL_OK) {
+                completion_set_protocol_result(
+                    completion, HOST_PROTOCOL_RESULT_INVALID_PARAMETER);
+                return HOST_PROTOCOL_OK;
+            }
+        }
+        job->argument.read_registers.count = count;
     }
 
-    /* 轴 3 的 ERA 专用功能不伪装成 PMC006B6 工作模式。 */
+    /* 轴 3 的 ERA 专用功能不伪装成 PMC006B6 工作模式/位置语义。 */
     if ((operation == HOST_MOTOR_JOB_GET_MODE ||
-         operation == HOST_MOTOR_JOB_SET_MODE) && request->axis == 3U) {
+         operation == HOST_MOTOR_JOB_SET_MODE ||
+         operation == HOST_MOTOR_JOB_SET_POSITION) && request->axis == 3U) {
         completion_set_protocol_result(completion,
                                        HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
         capture_watchdog_snapshot(dispatch, completion);
+        return HOST_PROTOCOL_OK;
+    }
+
+        if (request->axis == 4U && operation == HOST_MOTOR_JOB_GET_STATUS) {
+            job->valid = true;
+            *needs_execution = true;
+            return HOST_PROTOCOL_OK;
+        }
+        if (request->axis == 4U) {
+        if (operation != HOST_MOTOR_JOB_ENABLE && operation != HOST_MOTOR_JOB_DISABLE &&
+            operation != HOST_MOTOR_JOB_STOP && operation != HOST_MOTOR_JOB_SET_VELOCITY &&
+            operation != HOST_MOTOR_JOB_SET_DC_OUTPUT) {
+            completion_set_protocol_result(completion, HOST_PROTOCOL_RESULT_NOT_SUPPORTED);
+            return HOST_PROTOCOL_OK;
+        }
+        if (operation == HOST_MOTOR_JOB_SET_VELOCITY && job->argument.velocity < 0) {
+            completion_set_protocol_result(completion, HOST_PROTOCOL_RESULT_RANGE);
+            return HOST_PROTOCOL_OK;
+        }
+        result = watchdog_gate(dispatch, request->command);
+        if (result != HOST_PROTOCOL_RESULT_OK) {
+            completion_set_protocol_result(completion, result);
+            return HOST_PROTOCOL_OK;
+        }
+        job->valid = true;
+        *needs_execution = true;
         return HOST_PROTOCOL_OK;
     }
 
@@ -699,6 +936,18 @@ int host_dispatch_complete(
     case HOST_MOTOR_JOB_GET_STATUS:
         ret = build_status_response(completion, response);
         break;
+    case HOST_MOTOR_JOB_GET_VEHICLE_STATUS:
+        ret = response_set_result(response, result);
+        if (ret == HOST_PROTOCOL_OK && result == HOST_PROTOCOL_RESULT_OK && completion->vehicle_status_valid) {
+            const struct vehicle_drive_snapshot *s = &completion->vehicle_status;
+            response->payload_length = 9;
+            response->payload[2] = s->target_direction;
+            host_protocol_payload_write_u16(response->payload, 9, 3, s->target_duty_permille);
+            host_protocol_payload_write_u16(response->payload, 9, 5, s->applied_duty_permille);
+            response->payload[7] = s->output_state;
+            response->payload[8] = (s->fault ? 1 : 0) | (s->watchdog_latched ? 2 : 0);
+        }
+        break;
     case HOST_MOTOR_JOB_GET_MODE:
     case HOST_MOTOR_JOB_SET_MODE:
         ret = completion->mode_valid && result == HOST_PROTOCOL_RESULT_OK
@@ -708,6 +957,9 @@ int host_dispatch_complete(
         break;
     case HOST_MOTOR_JOB_STOP_ALL:
         ret = build_stop_all_response(completion, response);
+        break;
+    case HOST_MOTOR_JOB_READ_REGISTER:
+        ret = build_read_registers_response(completion, response);
         break;
     default:
         ret = response_set_result(response, result);
@@ -745,8 +997,8 @@ int host_dispatch_handle(
     }
 
     if (needs_execution) {
-        execute_result = host_motor_job_execute(&job, dispatch->axes,
-                                                &completion);
+        execute_result = host_motor_job_execute_with_controls(&job, dispatch->axes,
+            dispatch->dc, dispatch->vehicle, now_ms, &completion);
         (void)execute_result;
         /* execute 会重新初始化 Completion；快照必须在执行后重新采集。 */
         capture_watchdog_snapshot(dispatch, &completion);

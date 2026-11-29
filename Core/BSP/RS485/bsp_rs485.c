@@ -1,8 +1,8 @@
 /**
  * @file    bsp_rs485.c
- * @brief   USART3 + 自动收发 TTL-RS485 驱动
+ * @brief   UART5 + 自动收发 TTL-RS485 驱动
  *
- * USART3 RX 采用循环 DMA。中断回调只记录 DMA 游标/错误并释放信号量，
+ * UART5 RX 采用循环 DMA。中断回调只记录 DMA 游标/错误并释放信号量，
  * 数据复制、环形缓冲处理、错误恢复和 DMA 重启均在任务上下文完成。
  */
 #include "bsp_rs485_conf.h"
@@ -95,7 +95,7 @@ static bool rs485_format_supported(uint32_t baudrate, char parity,
 /* 判断 CubeMX 已经写入的 HAL 配置是否与 Modbus 端点配置一致。 */
 static bool rs485_uart_config_matches(uint32_t baudrate)
 {
-    return BSP_RS485_UART_HANDLE.Instance == USART3 &&
+    return BSP_RS485_UART_HANDLE.Instance == UART5 &&
            BSP_RS485_UART_HANDLE.Init.BaudRate == baudrate &&
            BSP_RS485_UART_HANDLE.Init.WordLength == UART_WORDLENGTH_8B &&
            BSP_RS485_UART_HANDLE.Init.StopBits == UART_STOPBITS_1 &&
@@ -107,7 +107,7 @@ static bool rs485_uart_config_matches(uint32_t baudrate)
 
 static bool rs485_uart_is_initialized(void)
 {
-    return BSP_RS485_UART_HANDLE.Instance == USART3 &&
+    return BSP_RS485_UART_HANDLE.Instance == UART5 &&
            BSP_RS485_UART_HANDLE.gState != HAL_UART_STATE_RESET &&
            BSP_RS485_UART_HANDLE.RxState != HAL_UART_STATE_RESET;
 }
@@ -116,7 +116,7 @@ static bool rs485_dma_is_configured(void)
 {
     DMA_HandleTypeDef *dma = BSP_RS485_UART_HANDLE.hdmarx;
 
-    return BSP_RS485_UART_HANDLE.Instance == USART3 &&
+    return BSP_RS485_UART_HANDLE.Instance == UART5 &&
            dma != NULL && dma->Instance != NULL;
 }
 
@@ -231,7 +231,7 @@ static int rs485_stop_dma_locked(void)
      * 初始化失败回滚时，DMA 可能尚未由 HAL 配置完成。此时只要 DMAR
      * 没有打开，就没有需要停止的接收资源，必须允许继续释放互斥锁和信号量。
      */
-    if (BSP_RS485_UART_HANDLE.Instance != USART3) {
+    if (BSP_RS485_UART_HANDLE.Instance != UART5) {
         return BSP_RS485_ERR_UART;
     }
     if (!rs485_dma_is_configured()) {
@@ -640,7 +640,7 @@ void BSP_Rs485_OnRxEvent(UART_HandleTypeDef *huart,
                          uint16_t size,
                          HAL_UART_RxEventTypeTypeDef event_type)
 {
-    if (!s_initialized || huart == NULL || huart->Instance != USART3) {
+    if (!s_initialized || huart == NULL || huart->Instance != UART5) {
         return;
     }
 
@@ -660,7 +660,7 @@ void BSP_Rs485_OnRxEvent(UART_HandleTypeDef *huart,
 
 void BSP_Rs485_OnUartError(UART_HandleTypeDef *huart)
 {
-    if (!s_initialized || huart == NULL || huart->Instance != USART3) {
+    if (!s_initialized || huart == NULL || huart->Instance != UART5) {
         return;
     }
 

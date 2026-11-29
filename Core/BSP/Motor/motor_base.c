@@ -414,6 +414,10 @@ int motor_get_alarm(struct motor_base *me, uint32_t *alarm)
 
 int motor_move_relative(struct motor_base *me, int64_t position)
 { MOTION_CALL(move_relative, (me, position), true); }
+int motor_move_relative_degrees(struct motor_base *me, int32_t degrees)
+{ MOTION_CALL(move_relative_degrees, (me, degrees), true); }
+int motor_move_absolute_degrees(struct motor_base *me, int32_t degrees)
+{ MOTION_CALL(move_absolute_degrees, (me, degrees), true); }
 int motor_move_absolute(struct motor_base *me, int64_t position)
 { MOTION_CALL(move_absolute, (me, position), true); }
 int motor_set_velocity(struct motor_base *me, int32_t velocity)
@@ -470,6 +474,10 @@ int motor_home(struct motor_base *me)
 
 int motor_set_mode(struct motor_base *me, uint32_t mode)
 { CONFIG_CALL(set_mode, (me, mode)); }
+int motor_set_position(struct motor_base *me, int64_t position)
+{ CONFIG_CALL(set_position, (me, position)); }
+int motor_set_zero(struct motor_base *me)
+{ CONFIG_CALL(set_zero, (me)); }
 int motor_get_mode(struct motor_base *me, uint32_t *mode)
 {
     if (mode == NULL) return motor_store_result(me, MOTOR_ERR_INVALID);

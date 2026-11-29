@@ -77,7 +77,7 @@ static bool cancel_filter_is_valid(
     return filter != NULL &&
            (!filter->match_axis ||
             (filter->axis >= 1U &&
-             filter->axis <= HOST_MOTOR_JOB_AXIS_COUNT));
+             filter->axis <= HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT));
 }
 
 static int map_worker_result(int result)
@@ -333,6 +333,27 @@ int host_motor_job_port_cancel_pending(
     }
     return port->ops->cancel_pending(
         port->context, reason, filter, cancelled_count);
+}
+
+int host_motor_job_port_has_pending_safety(
+    struct host_motor_job_port *port,
+    bool *pending)
+{
+    int ret;
+
+    if (pending != NULL) {
+        *pending = false;
+    }
+    ret = validate_port(port);
+    if (ret != HOST_MOTOR_PORT_OK || pending == NULL) {
+        return pending == NULL
+                   ? HOST_MOTOR_PORT_ERR_INVALID_ARGUMENT
+                   : ret;
+    }
+    if (port->ops->has_pending_safety == NULL) {
+        return HOST_MOTOR_PORT_ERR_NOT_SUPPORTED;
+    }
+    return port->ops->has_pending_safety(port->context, pending);
 }
 
 int host_motor_sync_port_init(

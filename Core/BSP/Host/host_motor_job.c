@@ -11,6 +11,76 @@ static bool axis_is_single(uint8_t axis)
     return axis >= 1U && axis <= HOST_MOTOR_JOB_AXIS_COUNT;
 }
 
+/* 该操作会不会让电机开始运动（需要参与轴 2 / 轴 3 互锁）。 */
+static bool operation_starts_motion(enum host_motor_job_operation operation)
+{
+    switch (operation) {
+    case HOST_MOTOR_JOB_MOVE_RELATIVE:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE:
+    case HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES:
+    case HOST_MOTOR_JOB_SET_VELOCITY:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/*
+ * 判断某轴此刻是否仍在运动。
+ *
+ * 以状态字的 BUSY/RUNNING 位为准，与 freertos.c 里初始化闸门使用的判据一致。
+ * 速度字段不参与判断：设备可能上报上一次运动的残余速度，用它会把已经停稳
+ * 的轴误判成运动中。
+ *
+ * 约定：
+ *   - 轴未初始化（指针为 NULL）→ 判定为不运动。本固件从未向它下发过命令；
+ *   - 轴不支持状态读取 → 无法判断，按不阻塞处理；
+ *   - 状态读取失败 → 判定为“可能仍在运动”。轴 2/轴 3 共用机械行程，
+ *     无法确认对方停稳时宁可拒绝本次运动，让上位机稍后重试。
+ */
+static bool motor_axis_still_moving(struct motor_base *motor)
+{
+    struct motor_status status;
+
+    if (motor == NULL) {
+        return false;
+    }
+    if (!motor_has_capability(motor, MOTOR_CAP_GET_STATUS)) {
+        return false;
+    }
+    memset(&status, 0, sizeof(status));
+    if (motor_get_status(motor, &status) != MOTOR_OK) {
+        return true;
+    }
+    return (status.state_flags & (MOTOR_STATE_BUSY | MOTOR_STATE_RUNNING)) != 0U;
+}
+
+/*
+ * 轴 2 / 轴 3 互锁。返回 MOTOR_ERR_BUSY 表示另一轴正在运动，本次运动不得下发。
+ */
+static int motion_interlock_check(
+    const struct host_motor_job *job,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT])
+{
+    uint8_t other_axis;
+
+    if (axes == NULL || !operation_starts_motion(job->operation)) {
+        return MOTOR_OK;
+    }
+    if (job->axis == HOST_MOTOR_JOB_INTERLOCK_AXIS_A) {
+        other_axis = HOST_MOTOR_JOB_INTERLOCK_AXIS_B;
+    } else if (job->axis == HOST_MOTOR_JOB_INTERLOCK_AXIS_B) {
+        other_axis = HOST_MOTOR_JOB_INTERLOCK_AXIS_A;
+    } else {
+        return MOTOR_OK;
+    }
+    if (motor_axis_still_moving(axes[other_axis - 1U])) {
+        return MOTOR_ERR_BUSY;
+    }
+    return MOTOR_OK;
+}
+
 static struct motor_base *job_axis(
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
     uint8_t axis)
@@ -52,6 +122,24 @@ static bool operation_matches_command(
         return command == HOST_PROTOCOL_CMD_GET_MODE;
     case HOST_MOTOR_JOB_SET_MODE:
         return command == HOST_PROTOCOL_CMD_SET_MODE;
+    case HOST_MOTOR_JOB_SET_POSITION:
+        return command == HOST_PROTOCOL_CMD_SET_POSITION;
+    case HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES:
+        return command == HOST_PROTOCOL_CMD_MOVE_RELATIVE_DEGREES;
+    case HOST_MOTOR_JOB_SET_ZERO:
+        return command == HOST_PROTOCOL_CMD_SET_ZERO;
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES:
+        return command == HOST_PROTOCOL_CMD_MOVE_ABSOLUTE_DEGREES;
+    case HOST_MOTOR_JOB_CLEAR_FAULT:
+        return command == HOST_PROTOCOL_CMD_CLEAR_FAULT;
+    case HOST_MOTOR_JOB_READ_REGISTER:
+        return command == HOST_PROTOCOL_CMD_READ_REGISTER;
+    case HOST_MOTOR_JOB_SET_VEHICLE: return command == HOST_PROTOCOL_CMD_SET_VEHICLE;
+    case HOST_MOTOR_JOB_STOP_VEHICLE: return command == HOST_PROTOCOL_CMD_STOP_VEHICLE;
+    case HOST_MOTOR_JOB_GET_VEHICLE_STATUS: return command == HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS;
+    case HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT: return command == HOST_PROTOCOL_CMD_CLEAR_VEHICLE_FAULT;
+    case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+        return command == HOST_PROTOCOL_CMD_SET_DC_OUTPUT;
     case HOST_MOTOR_JOB_NONE:
     default:
         return false;
@@ -77,6 +165,15 @@ static int job_argument_result(const struct host_motor_job *job)
         return host_motor_job_mode_is_valid(job->argument.mode)
                    ? MOTOR_OK
                    : MOTOR_ERR_RANGE;
+    case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+        /* 不驱动模式（COAST/BRAKE）的占空比由 dc_motor 内部忽略，
+         * 这里只校验取值范围，避免用户选刹车时还要手动把 duty 改 0。 */
+        if (job->axis != 4U ||
+            job->argument.dc_output.mode > DC_MOTOR_OUTPUT_BRAKE ||
+            job->argument.dc_output.duty_permille > DC_MOTOR_MAX_DUTY_PERMILLE) {
+            return MOTOR_ERR_RANGE;
+        }
+        return MOTOR_OK;
     default:
         return MOTOR_OK;
     }
@@ -129,6 +226,40 @@ static int execute_single_motor_job(
             completion->target_velocity_valid = true;
         }
         break;
+    case HOST_MOTOR_JOB_SET_POSITION:
+        result = motor_set_position(motor, job->argument.position);
+        break;
+    case HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES:
+        result = motor_move_relative_degrees(motor, job->argument.degrees);
+        break;
+    case HOST_MOTOR_JOB_SET_ZERO:
+        result = motor_set_zero(motor);
+        break;
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES:
+        result = motor_move_absolute_degrees(motor, job->argument.degrees);
+        break;
+    case HOST_MOTOR_JOB_CLEAR_FAULT:
+        result = motor_clear_fault(motor);
+        break;
+    case HOST_MOTOR_JOB_READ_REGISTER: {
+        uint8_t i;
+        uint8_t count = job->argument.read_registers.count;
+
+        if (count > HOST_MOTOR_JOB_MAX_REGISTERS) {
+            count = HOST_MOTOR_JOB_MAX_REGISTERS;
+        }
+        completion->parameter_count = count;
+        completion->parameters_valid = true;
+        result = MOTOR_OK;
+        for (i = 0U; i < count; ++i) {
+            uint32_t value = 0U;
+            int read_result = motor_read_parameter(
+                motor, job->argument.read_registers.addresses[i], &value);
+            completion->parameter_values[i] =
+                read_result == MOTOR_OK ? (uint16_t)value : 0xFFFFU;
+        }
+        break;
+    }
     case HOST_MOTOR_JOB_GET_STATUS:
         /* 编码器是附加字段；其失败不能覆盖主状态读取结果。 */
         completion->encoder_position = 0;
@@ -230,7 +361,7 @@ void host_motor_completion_init(struct host_motor_completion *completion)
     completion->source = HOST_MOTOR_JOB_SOURCE_COMMAND;
     completion->response_kind = HOST_MOTOR_JOB_RESPONSE_COMMAND;
     completion->motor_result = MOTOR_ERR_NOT_INITIALIZED;
-    for (axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
+    for (axis = 0U; axis < HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT; ++axis) {
         completion->stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
     }
 }
@@ -257,6 +388,18 @@ motor_capability_mask_t host_motor_job_capability_for_operation(
         return MOTOR_CAP_GET_MODE;
     case HOST_MOTOR_JOB_SET_MODE:
         return MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE;
+    case HOST_MOTOR_JOB_SET_POSITION:
+        return MOTOR_CAP_SET_POSITION;
+    case HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES:
+        return MOTOR_CAP_MOVE_RELATIVE_DEGREES;
+    case HOST_MOTOR_JOB_SET_ZERO:
+        return MOTOR_CAP_SET_ZERO;
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES:
+        return MOTOR_CAP_MOVE_ABSOLUTE_DEGREES;
+    case HOST_MOTOR_JOB_CLEAR_FAULT:
+        return MOTOR_CAP_CLEAR_FAULT;
+    case HOST_MOTOR_JOB_READ_REGISTER:
+        return MOTOR_CAP_READ_PARAMETER;
     default:
         return 0U;
     }
@@ -296,6 +439,7 @@ uint8_t host_motor_job_operation_flags(
     case HOST_MOTOR_JOB_DISABLE:
     case HOST_MOTOR_JOB_STOP:
     case HOST_MOTOR_JOB_STOP_ALL:
+    case HOST_MOTOR_JOB_STOP_VEHICLE:
         return HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR |
                HOST_MOTOR_JOB_OPERATION_SAFETY;
     case HOST_MOTOR_JOB_ENABLE:
@@ -305,6 +449,16 @@ uint8_t host_motor_job_operation_flags(
     case HOST_MOTOR_JOB_GET_STATUS:
     case HOST_MOTOR_JOB_GET_MODE:
     case HOST_MOTOR_JOB_SET_MODE:
+    case HOST_MOTOR_JOB_SET_POSITION:
+    case HOST_MOTOR_JOB_MOVE_RELATIVE_DEGREES:
+    case HOST_MOTOR_JOB_SET_ZERO:
+    case HOST_MOTOR_JOB_MOVE_ABSOLUTE_DEGREES:
+    case HOST_MOTOR_JOB_CLEAR_FAULT:
+    case HOST_MOTOR_JOB_READ_REGISTER:
+    case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+    case HOST_MOTOR_JOB_SET_VEHICLE:
+    case HOST_MOTOR_JOB_GET_VEHICLE_STATUS:
+    case HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT:
         return HOST_MOTOR_JOB_OPERATION_REQUIRES_MOTOR;
     case HOST_MOTOR_JOB_NONE:
     case HOST_MOTOR_JOB_DEVICE_INFO:
@@ -351,6 +505,8 @@ uint16_t host_motor_job_map_motor_result(int motor_result)
         return HOST_PROTOCOL_RESULT_BUSY;
     case MOTOR_ERR_RANGE:
         return HOST_PROTOCOL_RESULT_RANGE;
+    case MOTOR_ERR_NOT_CONFIGURED:
+        return HOST_PROTOCOL_RESULT_NOT_CONFIGURED;
     case MOTOR_ERR_FAULT:
         return HOST_PROTOCOL_RESULT_FAULT;
     default:
@@ -427,14 +583,15 @@ void host_motor_completion_mark_cancelled(
     completion->mode_valid = false;
     completion->device_info_count = 0U;
     memset(completion->device_info, 0, sizeof(completion->device_info));
-    for (axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
+    for (axis = 0U; axis < HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT; ++axis) {
         completion->stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
     }
 }
 
-int host_motor_job_execute(
+int host_motor_job_execute_with_controls(
     const struct host_motor_job *job,
     struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
+    struct dc_motor *dc, struct vehicle_drive *vehicle, uint32_t now_ms,
     struct host_motor_completion *completion)
 {
     struct motor_base *motor;
@@ -476,14 +633,17 @@ int host_motor_job_execute(
             completion->motor_result = MOTOR_ERR_INVALID;
             return MOTOR_ERR_INVALID;
         }
-        if (axes == NULL) {
-            completion->motor_result = MOTOR_ERR_NOT_INITIALIZED;
-            return MOTOR_ERR_NOT_INITIALIZED;
+        if (vehicle != NULL) {
+            completion->vehicle_stop_valid = true;
+            completion->vehicle_stop_result = job->source == HOST_MOTOR_JOB_SOURCE_INTERNAL_SAFETY
+                ? vehicle_drive_latch_watchdog(vehicle, now_ms) : vehicle_drive_brake_now(vehicle, now_ms);
         }
-
-        result = MOTOR_OK;
+        /* Local DC output goes safe before any potentially slow bus transaction. */
+        completion->stop_results[3] = job->dc_stop_preexecuted ? job->dc_stop_result :
+            dc == NULL ? MOTOR_ERR_NOT_CONFIGURED : dc_motor_stop(dc);
+        result = completion->stop_results[3];
         for (axis = 0U; axis < HOST_MOTOR_JOB_AXIS_COUNT; ++axis) {
-            motor = axes[axis];
+            motor = axes == NULL ? NULL : axes[axis];
             if (motor == NULL) {
                 completion->stop_results[axis] = MOTOR_ERR_NOT_INITIALIZED;
             } else if (!motor_has_capability(motor, MOTOR_CAP_STOP)) {
@@ -496,6 +656,36 @@ int host_motor_job_execute(
                 result = completion->stop_results[axis];
             }
         }
+        if (completion->vehicle_stop_valid && result == MOTOR_OK)
+            result = completion->vehicle_stop_result;
+        completion->motor_result = result;
+        return result;
+    }
+
+    if (job->operation >= HOST_MOTOR_JOB_SET_VEHICLE && job->operation <= HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT) {
+        result = MOTOR_ERR_NOT_CONFIGURED;
+        if (job->axis != 0) result = MOTOR_ERR_INVALID;
+        else if (vehicle != NULL) {
+            if (job->vehicle_generation_valid &&
+                job->vehicle_generation != vehicle->safety_generation &&
+                (job->operation == HOST_MOTOR_JOB_SET_VEHICLE ||
+                 job->operation == HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT)) {
+                host_motor_completion_mark_cancelled(completion, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+                return MOTOR_ERR_BUSY;
+            }
+            switch (job->operation) {
+            case HOST_MOTOR_JOB_SET_VEHICLE:
+                result = vehicle_drive_set_target(vehicle, job->argument.dc_output.mode,
+                    job->argument.dc_output.duty_permille, now_ms); break;
+            case HOST_MOTOR_JOB_STOP_VEHICLE: result = vehicle_drive_stop(vehicle, now_ms); break;
+            case HOST_MOTOR_JOB_CLEAR_VEHICLE_FAULT: result = vehicle_drive_clear_fault(vehicle); break;
+            case HOST_MOTOR_JOB_GET_VEHICLE_STATUS:
+                result = vehicle_drive_get_snapshot(vehicle, &completion->vehicle_status);
+                completion->vehicle_status_valid = result == MOTOR_OK;
+                break;
+            default: break;
+            }
+        }
         completion->motor_result = result;
         return result;
     }
@@ -503,6 +693,46 @@ int host_motor_job_execute(
     if (!host_motor_job_operation_requires_motor(job->operation)) {
         completion->motor_result = MOTOR_ERR_INVALID;
         return MOTOR_ERR_INVALID;
+    }
+
+    if (dc != NULL && job->safety_generation_valid &&
+        job->safety_generation != dc_motor_generation(dc) &&
+        !host_motor_job_operation_is_safety(job->operation) &&
+        job->source != HOST_MOTOR_JOB_SOURCE_STATUS) {
+        host_motor_completion_mark_cancelled(completion, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+        return MOTOR_ERR_BUSY;
+    }
+    if (job->axis == 4U) {
+        result = MOTOR_ERR_NOT_CONFIGURED;
+        if (dc != NULL) {
+            if (job->safety_generation_valid && job->safety_generation != dc_motor_generation(dc) &&
+                !host_motor_job_operation_is_safety(job->operation) && job->source != HOST_MOTOR_JOB_SOURCE_STATUS) {
+                host_motor_completion_mark_cancelled(completion, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED);
+                return MOTOR_ERR_BUSY;
+            }
+            switch (job->operation) {
+            case HOST_MOTOR_JOB_ENABLE: result = dc_motor_enable(dc); break;
+            case HOST_MOTOR_JOB_DISABLE: result = dc_motor_disable(dc); break;
+            case HOST_MOTOR_JOB_STOP: result = job->dc_stop_preexecuted ? job->dc_stop_result : dc_motor_stop(dc); break;
+            case HOST_MOTOR_JOB_SET_VELOCITY: result = dc_motor_set_velocity(dc, job->argument.velocity); break;
+            case HOST_MOTOR_JOB_GET_STATUS:
+                if (job->source != HOST_MOTOR_JOB_SOURCE_STATUS) result = MOTOR_ERR_NOT_IMPLEMENTED;
+                else result = dc_motor_get_snapshot(dc, &completion->dc_status);
+                break;
+            case HOST_MOTOR_JOB_SET_DC_OUTPUT:
+                result = dc_motor_set_output(dc,
+                    (enum dc_motor_output_mode)job->argument.dc_output.mode,
+                    job->argument.dc_output.duty_permille);
+                break;
+            default: result = MOTOR_ERR_NOT_IMPLEMENTED; break;
+            }
+        }
+        if (job->operation == HOST_MOTOR_JOB_GET_STATUS) {
+            completion->dc_status_valid = true;
+            completion->dc_status.result = host_motor_job_map_motor_result(result);
+        }
+        completion->motor_result = result;
+        return result;
     }
 
     if (!axis_is_single(job->axis)) {
@@ -514,8 +744,36 @@ int host_motor_job_execute(
         return MOTOR_ERR_NOT_INITIALIZED;
     }
 
+    /*
+     * 轴 2 与轴 3 不得同时运动。
+     *
+     * 命令是串行下发的，但“命令返回 OK”只代表已被驱动器接受，物理运动
+     * 可能还在进行。所以在真正下发运动之前，先用状态反馈确认另一轴停稳；
+     * 不满足就返回 BUSY，让上位机等待后重试，而不是让两个轴同时动起来。
+     */
+    result = motion_interlock_check(job, axes);
+    if (result != MOTOR_OK) {
+        completion->motor_result = result;
+        return result;
+    }
+
     motor = job_axis(axes, job->axis);
     result = execute_single_motor_job(job, motor, completion);
     completion->motor_result = result;
     return result;
+}
+
+int host_motor_job_execute(const struct host_motor_job *job,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT],
+    struct host_motor_completion *completion)
+{
+    return host_motor_job_execute_with_dc(job, axes, NULL, completion);
+}
+
+int host_motor_job_execute_with_dc(const struct host_motor_job *job,
+    struct motor_base *const axes[HOST_MOTOR_JOB_AXIS_COUNT], struct dc_motor *dc,
+    struct host_motor_completion *completion)
+{
+    return host_motor_job_execute_with_controls(job, axes, dc, NULL,
+        job ? job->received_at_ms : 0, completion);
 }

@@ -12,16 +12,55 @@
         },
         {
             "name": "Debug",
+            "displayName": "Debug (实际使用模式, 带调试符号)",
+            "description": "上电静默，只执行上位机命令；journal 开启（需要健康的 W25Q64）",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
+                "CMAKE_BUILD_TYPE": "Debug",
+                "DEMO_AXIS_SEQUENCE": "OFF"
             }
         },
         {
             "name": "Release",
+            "displayName": "Release (实际使用模式)",
+            "description": "上电静默；优化编译；journal 开启",
             "inherits": "default",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
+                "CMAKE_BUILD_TYPE": "Release",
+                "DEMO_AXIS_SEQUENCE": "OFF"
+            }
+        },
+        {
+            "name": "Product",
+            "displayName": "Product (交付/实际使用模式)",
+            "description": "等同 Release，显式关闭演示序列；演示代码不参与编译",
+            "inherits": "default",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "DEMO_AXIS_SEQUENCE": "OFF",
+                "BENCH_SKIP_MOTION_JOURNAL": "OFF"
+            }
+        },
+        {
+            "name": "Demo",
+            "displayName": "Demo (演示模式, 上电自动动作)",
+            "description": "上电等三轴就绪后自动跑序列；跳过存储 journal（台架 W25Q64 坏单元）",
+            "inherits": "default",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "DEMO_AXIS_SEQUENCE": "ON",
+                "BENCH_SKIP_MOTION_JOURNAL": "ON"
+            }
+        },
+        {
+            "name": "Bench",
+            "displayName": "Bench (台架调试, 无演示)",
+            "description": "跳过 journal，上电静默，用上位机手动驱动",
+            "inherits": "default",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "DEMO_AXIS_SEQUENCE": "OFF",
+                "BENCH_SKIP_MOTION_JOURNAL": "ON"
             }
         }
     ],
@@ -33,6 +72,18 @@
         {
             "name": "Release",
             "configurePreset": "Release"
+        },
+        {
+            "name": "Product",
+            "configurePreset": "Product"
+        },
+        {
+            "name": "Demo",
+            "configurePreset": "Demo"
+        },
+        {
+            "name": "Bench",
+            "configurePreset": "Bench"
         }
     ]
 }

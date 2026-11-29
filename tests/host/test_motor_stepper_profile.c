@@ -28,6 +28,7 @@ static unsigned s_write_multiple_calls;
 static unsigned s_broadcast_calls;
 static unsigned s_transaction_calls;
 static uint16_t s_last_write_address;
+static uint16_t s_last_write_value;
 static uint16_t s_fake_mode;
 static bool s_fake_mode_write_updates_device;
 static int s_fake_mode_read_error;
@@ -43,6 +44,7 @@ static void fake_bus_reset(void)
     s_broadcast_calls = 0U;
     s_transaction_calls = 0U;
     s_last_write_address = 0U;
+    s_last_write_value = 0U;
     s_fake_mode = MOTOR_STEPPER_MODE_POSITION;
     s_fake_mode_write_updates_device = true;
     s_fake_mode_read_error = MODBUS_BUS_OK;
@@ -97,6 +99,7 @@ int modbus_bus_write_register(struct modbus_bus *bus, uint8_t slave_id,
     ++s_write_calls;
     ++s_transaction_calls;
     s_last_write_address = address;
+    s_last_write_value = value;
     if (address == REG_MODE) {
         ++s_mode_write_calls;
         if (s_fake_mode_write_updates_device) {
@@ -228,10 +231,11 @@ static int test_open_loop_without_feedback_and_absolute_command(void)
     CHECK(s_transaction_calls == transactions_before);
     CHECK(!stepper.base.motion_requested);
 
-    /* 绝对位置运动命令描述目标，不代表电机安装了绝对值编码器。 */
+    /* 绝对位置运动命令描述目标，不代表电机安装了绝对值编码器。
+     * 32 位写入现为两条 0x06（先高字后低字）。 */
     CHECK(motor_move_absolute(&stepper.base, 42) == MOTOR_OK);
     CHECK(s_transaction_calls > 0U);
-    CHECK(s_last_write_address == REG_ABSOLUTE_POSITION);
+    CHECK(s_last_write_address == REG_ABSOLUTE_POSITION + 1U);
     CHECK(stepper.base.motion_requested);
     CHECK(stop_stepper(&stepper) == MOTOR_OK);
     return 0;
@@ -583,6 +587,115 @@ static int test_absolute_feedback_resolution_profiles(void)
     return 0;
 }
 
+static int test_move_relative_degrees_conversion(void)
+{
+    static const struct motor_modbus_endpoint endpoint = {
+        .bus = &s_fake_bus, .slave_id = 1U
+    };
+    struct motor_stepper stepper;
+    int ret;
+
+    /* 10:1 减速比：90° = 40960 计数。 */
+    {
+        const struct motor_stepper_config config = {
+            .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
+            .feedback_type = MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN,
+            .default_mode = MOTOR_STEPPER_MODE_POSITION,
+            .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
+            .feature_mask = MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+            .reduction_num = 10U,
+            .reduction_den = 1U
+        };
+        fake_bus_reset();
+        memset(&stepper, 0, sizeof(stepper));
+        CHECK(motor_stepper_init(&stepper, "deg", &endpoint, &config) == MOTOR_OK);
+        CHECK(motor_init(&stepper.base) == MOTOR_OK);
+        CHECK(motor_move_relative_degrees(&stepper.base, 90) == MOTOR_OK);
+        CHECK(s_last_write_address == 0x6045U);
+        CHECK(s_last_write_value == 40960U);
+        CHECK(stepper.base.motion_requested);
+        CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    }
+
+    /* 负角度 = 反方向，量值相同；0 角度拒绝。 */
+    {
+        const struct motor_stepper_config config = {
+            .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
+            .feedback_type = MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN,
+            .default_mode = MOTOR_STEPPER_MODE_POSITION,
+            .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
+            .feature_mask = MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+            .reduction_num = 10U,
+            .reduction_den = 1U
+        };
+        fake_bus_reset();
+        memset(&stepper, 0, sizeof(stepper));
+        CHECK(motor_stepper_init(&stepper, "deg", &endpoint, &config) == MOTOR_OK);
+        CHECK(motor_init(&stepper.base) == MOTOR_OK);
+        CHECK(motor_move_relative_degrees(&stepper.base, -90) == MOTOR_OK);
+        CHECK(s_last_write_value == 24576U);
+        CHECK(motor_move_relative_degrees(&stepper.base, 0) == MOTOR_ERR_RANGE);
+        CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    }
+
+    /* 1:1 减速比：90° = 4096 计数。 */
+    {
+        const struct motor_stepper_config config = {
+            .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
+            .feedback_type = MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN,
+            .default_mode = MOTOR_STEPPER_MODE_POSITION,
+            .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
+            .feature_mask = MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+            .reduction_num = 1U,
+            .reduction_den = 1U
+        };
+        fake_bus_reset();
+        memset(&stepper, 0, sizeof(stepper));
+        CHECK(motor_stepper_init(&stepper, "deg", &endpoint, &config) == MOTOR_OK);
+        CHECK(motor_init(&stepper.base) == MOTOR_OK);
+        CHECK(motor_move_relative_degrees(&stepper.base, 90) == MOTOR_OK);
+        CHECK(s_last_write_value == 4096U);
+        CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    }
+
+    (void)ret;
+    return 0;
+}
+
+static int test_set_zero_and_absolute_degrees(void)
+{
+    static const struct motor_modbus_endpoint endpoint = {
+        .bus = &s_fake_bus, .slave_id = 1U
+    };
+    const struct motor_stepper_config config = {
+        .control_mode = MOTOR_STEPPER_CONTROL_CLOSED_LOOP,
+        .feedback_type = MOTOR_STEPPER_FEEDBACK_ABSOLUTE_MULTI_TURN,
+        .default_mode = MOTOR_STEPPER_MODE_POSITION,
+        .allowed_mode_mask = MOTOR_STEPPER_MODE_MASK_ALL,
+        .feature_mask = MOTOR_STEPPER_FEATURE_CLOSED_LOOP,
+        .reduction_num = 10U,
+        .reduction_den = 1U
+    };
+    struct motor_stepper stepper;
+
+    fake_bus_reset();
+    memset(&stepper, 0, sizeof(stepper));
+    CHECK(motor_stepper_init(&stepper, "deg", &endpoint, &config) == MOTOR_OK);
+    CHECK(motor_init(&stepper.base) == MOTOR_OK);
+
+    /* 未 SET_ZERO 前，绝对角度移动必须报 NOT_INITIALIZED。 */
+    CHECK(motor_move_absolute_degrees(&stepper.base, 90) == MOTOR_ERR_NOT_INITIALIZED);
+
+    /* SET_ZERO 记录当前位置（fake 读回 0）为零点。 */
+    CHECK(motor_set_zero(&stepper.base) == MOTOR_OK);
+    CHECK(motor_move_absolute_degrees(&stepper.base, 90) == MOTOR_OK);
+    CHECK(s_last_write_address == 0x6045U);
+    CHECK(s_last_write_value == 40960U);
+    CHECK(stepper.base.motion_requested);
+    CHECK(stop_stepper(&stepper) == MOTOR_OK);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_invalid_profile_combinations() == 0);
@@ -599,6 +712,8 @@ int main(void)
     CHECK(test_mode_configuration_validation() == 0);
     CHECK(test_closed_loop_feedback_capabilities() == 0);
     CHECK(test_absolute_feedback_resolution_profiles() == 0);
+    CHECK(test_move_relative_degrees_conversion() == 0);
+    CHECK(test_set_zero_and_absolute_degrees() == 0);
     puts("motor stepper profile host tests passed");
     return 0;
 }

@@ -14,6 +14,35 @@
     } \
 } while (0)
 
+struct fake_dc_output {
+    unsigned calls;
+    uint32_t rpm;
+    bool enabled;
+    int result;
+};
+
+static int fake_dc_apply(void *context, uint32_t rpm, bool enabled)
+{
+    struct fake_dc_output *output = (struct fake_dc_output *)context;
+    ++output->calls;
+    output->rpm = rpm;
+    output->enabled = enabled;
+    return output->result;
+}
+
+static int fake_dc_init(struct dc_motor *dc, struct fake_dc_output *output)
+{
+    const struct dc_motor_config config = {
+        .configured = true,
+        .max_rpm = 3000U,
+        .context = output,
+        .apply = fake_dc_apply
+    };
+    memset(output, 0, sizeof(*output));
+    output->result = MOTOR_OK;
+    return dc_motor_init(dc, &config);
+}
+
 struct fake_motor {
     struct motor_base base;
     int init_result;
@@ -282,8 +311,13 @@ static int test_cancel_by_axis_and_motion_only(void)
     CHECK(host_motor_worker_cancel_pending_filtered(
               &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
               &cancelled_count) == HOST_MOTOR_WORKER_OK);
-    CHECK(cancelled_count == 1U);
-    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 3U);
+    CHECK(cancelled_count == 2U);
+    CHECK(host_motor_worker_pending_normal(&fixture.worker) == 2U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
+          HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled);
+    CHECK(completion.sequence == 101U);
+    CHECK(completion.operation == HOST_MOTOR_JOB_ENABLE);
     CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
           HOST_MOTOR_WORKER_OK);
     CHECK(completion.cancelled);
@@ -296,18 +330,11 @@ static int test_cancel_by_axis_and_motion_only(void)
     CHECK(host_motor_worker_cancel_pending(
               &fixture.worker, HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED,
               &cancelled_count) == HOST_MOTOR_WORKER_OK);
-    CHECK(cancelled_count == 3U);
+    CHECK(cancelled_count == 2U);
     CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
           HOST_MOTOR_WORKER_OK);
     CHECK(completion.cancelled);
     CHECK(completion.sequence == 100U);
-    CHECK(completion.response_required);
-    CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_COMMAND);
-    CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_COMMAND);
-    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) ==
-          HOST_MOTOR_WORKER_OK);
-    CHECK(completion.cancelled);
-    CHECK(completion.sequence == 101U);
     CHECK(completion.response_required);
     CHECK(completion.source == HOST_MOTOR_JOB_SOURCE_COMMAND);
     CHECK(completion.response_kind == HOST_MOTOR_JOB_RESPONSE_COMMAND);
@@ -349,11 +376,11 @@ static int test_invalid_cancel_filters(void)
     cancelled_count = 99U;
     CHECK(host_motor_worker_cancel_pending_filtered(
               &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
-              &cancelled_count) == HOST_MOTOR_WORKER_ERR_INVALID_ARGUMENT);
+              &cancelled_count) == HOST_MOTOR_WORKER_OK);
     CHECK(cancelled_count == 0U);
     CHECK(host_motor_worker_pending_normal(&fixture.worker) == 1U);
 
-    filter.axis = (uint8_t)(HOST_MOTOR_JOB_AXIS_COUNT + 1U);
+    filter.axis = (uint8_t)(HOST_MOTOR_JOB_LOGICAL_AXIS_COUNT + 1U);
     cancelled_count = 99U;
     CHECK(host_motor_worker_cancel_pending_filtered(
               &fixture.worker, HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter,
@@ -652,8 +679,190 @@ static int test_cancel_pending_and_cancel_none(void)
     return 0;
 }
 
+static int test_axis4_motion_filter_cancels_enable_and_velocity_only(void)
+{
+    struct worker_fixture fixture;
+    struct host_motor_job physical = make_move_job(0x4900U, 10);
+    struct host_motor_job enable = make_enable_job(0x4901U, 4U);
+    struct host_motor_job velocity;
+    struct host_motor_job status;
+    const struct host_motor_worker_cancel_filter filter = {
+        .match_axis = true, .axis = 4U, .motion_only = true
+    };
+    struct host_motor_completion completion;
+    size_t cancelled = 0U;
+
+    CHECK(fixture_init(&fixture) == 0);
+    host_motor_job_init(&velocity);
+    velocity.valid = true;
+    velocity.axis = 4U;
+    velocity.sequence = 0x4902U;
+    velocity.operation = HOST_MOTOR_JOB_SET_VELOCITY;
+    velocity.command = HOST_PROTOCOL_CMD_SET_VELOCITY;
+    velocity.argument.velocity = 1200;
+    host_motor_job_init(&status);
+    status.valid = true;
+    status.axis = 4U;
+    status.sequence = 0x4903U;
+    status.operation = HOST_MOTOR_JOB_GET_STATUS;
+    status.command = HOST_PROTOCOL_CMD_GET_STATUS;
+    status.source = HOST_MOTOR_JOB_SOURCE_STATUS;
+    status.response_kind = HOST_MOTOR_JOB_RESPONSE_STATUS;
+    CHECK(host_motor_worker_submit(&fixture.worker, &physical) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &enable) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &velocity) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_submit(&fixture.worker, &status) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_cancel_pending_filtered(&fixture.worker,
+              HOST_MOTOR_JOB_CANCEL_STOP_REQUESTED, &filter, &cancelled) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled == 2U && host_motor_worker_pending_normal(&fixture.worker) == 2U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled && completion.axis == 4U && completion.sequence == enable.sequence);
+    CHECK(completion.operation == HOST_MOTOR_JOB_ENABLE);
+    CHECK(completion.cancel_protocol_result == HOST_PROTOCOL_RESULT_COMMAND_CANCELLED);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.cancelled && completion.axis == 4U && completion.sequence == velocity.sequence);
+    CHECK(host_motor_worker_cancel_pending(&fixture.worker,
+              HOST_MOTOR_JOB_CANCEL_QUEUE_FLUSHED, &cancelled) == HOST_MOTOR_WORKER_OK);
+    CHECK(cancelled == 2U);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.sequence == physical.sequence);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.sequence == status.sequence && completion.response_kind == HOST_MOTOR_JOB_RESPONSE_STATUS);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+static int test_axis4_worker_binding_and_default_not_configured(void)
+{
+    struct worker_fixture fixture;
+    struct dc_motor dc = {0};
+    struct fake_dc_output output;
+    struct host_motor_job job = make_stop_job(0x4a00U);
+    struct host_motor_completion completion;
+
+    CHECK(fixture_init(&fixture) == 0);
+    CHECK(fixture.worker.dc == NULL);
+    job.axis = 4U;
+    CHECK(host_motor_worker_submit_safety(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.axis == 4U && completion.sequence == job.sequence);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_CONFIGURED);
+    CHECK(fake_dc_init(&dc, &output) == MOTOR_OK);
+    fixture.worker.dc = &dc;
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.axis = 4U;
+    job.sequence = 0x4a01U;
+    job.operation = HOST_MOTOR_JOB_SET_VELOCITY;
+    job.command = HOST_PROTOCOL_CMD_SET_VELOCITY;
+    job.argument.velocity = 1200;
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.axis == 4U && completion.motor_result == MOTOR_OK);
+    job = make_enable_job(0x4a02U, 4U);
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.motor_result == MOTOR_OK && output.enabled && output.rpm == 1200U);
+    job = make_stop_job(0x4a03U);
+    job.axis = 4U;
+    CHECK(host_motor_worker_submit_safety(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.motor_result == MOTOR_OK && completion.axis == 4U);
+    CHECK(!output.enabled && output.rpm == 0U);
+    CHECK(fixture.motor.stop_calls == 0U && fixture.motor.move_calls == 0U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
+struct vehicle_worker_output {
+    uint8_t direction[2];
+    uint16_t duty[2];
+    unsigned brakes;
+};
+
+static int vehicle_worker_apply(void *context, uint8_t channel, uint8_t direction, uint16_t duty)
+{
+    struct vehicle_worker_output *output = context;
+    output->direction[channel] = direction;
+    output->duty[channel] = duty;
+    return MOTOR_OK;
+}
+
+static int vehicle_worker_brake(void *context, uint8_t channel)
+{
+    struct vehicle_worker_output *output = context;
+    output->duty[channel] = 0;
+    ++output->brakes;
+    return MOTOR_OK;
+}
+
+static int test_linked_vehicle_worker_routing_and_stop(void)
+{
+    struct worker_fixture fixture;
+    struct vehicle_drive vehicle = {0};
+    struct vehicle_worker_output output = {0};
+    const struct vehicle_drive_config config = {
+        .configured = true, .direction_guard_ms = 100U,
+        .channel = {{.invert_direction = false}, {.invert_direction = true}},
+        .context = &output, .apply = vehicle_worker_apply,
+        .brake = vehicle_worker_brake, .safe = vehicle_worker_brake
+    };
+    struct host_motor_job job;
+    struct host_motor_completion completion;
+    CHECK(fixture_init(&fixture) == 0);
+    host_motor_job_init(&job);
+    job.valid = true;
+    job.axis = 0U;
+    job.sequence = 0x7600U;
+    job.operation = HOST_MOTOR_JOB_SET_VEHICLE;
+    job.command = HOST_PROTOCOL_CMD_SET_VEHICLE;
+    job.argument.dc_output.mode = 1U;
+    job.argument.dc_output.duty_permille = 500U;
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.motor_result == MOTOR_ERR_NOT_CONFIGURED);
+    CHECK(vehicle_drive_init(&vehicle, &config, 0U) == MOTOR_OK);
+    fixture.worker.vehicle = &vehicle;
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.axis == 0U && completion.command == HOST_PROTOCOL_CMD_SET_VEHICLE);
+    CHECK(completion.motor_result == MOTOR_OK);
+    CHECK(vehicle_drive_update(&vehicle, 500U) == MOTOR_OK);
+    CHECK(output.duty[0] == 500U && output.duty[1] == 500U);
+    CHECK(output.direction[0] != output.direction[1]);
+    fixture.worker.now_ms = 500U;
+    job.operation = HOST_MOTOR_JOB_GET_VEHICLE_STATUS;
+    job.command = HOST_PROTOCOL_CMD_GET_VEHICLE_STATUS;
+    CHECK(host_motor_worker_submit(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.motor_result == MOTOR_OK && completion.vehicle_status_valid);
+    CHECK(completion.vehicle_status.applied_duty_permille == 500U);
+    job.operation = HOST_MOTOR_JOB_STOP_VEHICLE;
+    job.command = HOST_PROTOCOL_CMD_STOP_VEHICLE;
+    CHECK(host_motor_worker_submit_safety(&fixture.worker, &job) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_process_one(&fixture.worker) == HOST_MOTOR_WORKER_OK);
+    CHECK(host_motor_worker_pop_completion(&fixture.worker, &completion) == HOST_MOTOR_WORKER_OK);
+    CHECK(completion.motor_result == MOTOR_OK);
+    CHECK(vehicle_drive_update(&vehicle, 1000U) == MOTOR_OK);
+    CHECK(output.duty[0] == 0U && output.duty[1] == 0U);
+    CHECK(vehicle.output_state == VEHICLE_DRIVE_OUTPUT_BRAKE);
+    CHECK(fixture.motor.stop_calls == 0U && fixture.motor.move_calls == 0U);
+    CHECK(fixture_deinit(&fixture) == 0);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_linked_vehicle_worker_routing_and_stop() == 0);
+    CHECK(test_axis4_motion_filter_cancels_enable_and_velocity_only() == 0);
+    CHECK(test_axis4_worker_binding_and_default_not_configured() == 0);
     CHECK(test_uninitialized_api_results() == 0);
     CHECK(test_initialization_and_deinitialization() == 0);
     CHECK(test_idle_includes_unconsumed_completion() == 0);

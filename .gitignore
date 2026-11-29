@@ -1,5 +1,79 @@
-build
-mx.scratch
-!.settings
-.codegraph/
+# ===== 构建产物 =====
+build/
+build_*/
+tests/host/build_*/
+Objects/
+Listings/
+RTE/
+*.o
+*.obj
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.su
+*.axf
+*.crf
+*.dep
+*.lnp
+*.sct
+*.iex
+*.plg
+*.uvguix.*
 
+# ===== IDE / 工具缓存 =====
+.easyeda/
+.codegraph/
+mx.scratch
+.settings/
+__pycache__/
+*.py[cod]
+.venv/
+.venv-serial/
+tools/**/.venv/
+*.PDM
+*.vbw
+
+# ===== 本地临时文件 / 备份 =====
+tmp/
+backup/
+*.bak
+*.bak-*
+*.bak_*
+*.orig
+*.rej
+*~
+
+# ===== 日志 / 运行数据 =====
+*.log
+JLinkLog.txt
+JLinkSettings.ini
+tools/pipe_robot_serial_assistant/logs/
+build*/pipe-robot-gui-runs/
+
+# ===== 系统文件 =====
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# ===== 大体积参考资料（144MB 供应商安装包，超出 GitHub 单文件限制） =====
+Docs/管道小车电气资料/
+
+# ===== W25Q64 厂商资料：只保留数据手册/原理图，排除测试工程与压缩包 =====
+Docs/W25Q64/*.zip
+Docs/W25Q64/*.rar
+Docs/W25Q64/测试程序/
+Docs/W25Q64/**/*.o
+Docs/W25Q64/**/*.d
+Docs/W25Q64/**/*.crf
+Docs/W25Q64/**/*.dep
+Docs/W25Q64/**/*.axf
+Docs/W25Q64/**/*.lst
+Docs/W25Q64/**/*.map
+
+# ===== 与项目无关的孤立文件 =====
+pelican_bicycle_animation.html
+
+# ===== AI 工作目录（仅本地，不入库） =====
+.workbuddy/

@@ -54,6 +54,10 @@ typedef uint32_t motor_capability_mask_t;
 #define MOTOR_CAP_SET_MODE             (UINT32_C(1) << 16)
 #define MOTOR_CAP_GET_MODE             (UINT32_C(1) << 17)
 #define MOTOR_CAP_SAVE_PARAMETERS      (UINT32_C(1) << 18)
+#define MOTOR_CAP_SET_POSITION          (UINT32_C(1) << 19)
+#define MOTOR_CAP_MOVE_RELATIVE_DEGREES  (UINT32_C(1) << 25)
+#define MOTOR_CAP_SET_ZERO                (UINT32_C(1) << 26)
+#define MOTOR_CAP_MOVE_ABSOLUTE_DEGREES   (UINT32_C(1) << 27)
 #define MOTOR_CAP_RESET                (UINT32_C(1) << 20)
 #define MOTOR_CAP_CLEAR_FAULT          (UINT32_C(1) << 21)
 #define MOTOR_CAP_GET_STATUS           (UINT32_C(1) << 22)
@@ -67,6 +71,7 @@ typedef uint32_t motor_capability_mask_t;
 
 #define MOTOR_CAP_MOTION_MASK \
     (MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE | \
+     MOTOR_CAP_MOVE_RELATIVE_DEGREES | MOTOR_CAP_MOVE_ABSOLUTE_DEGREES | \
      MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION | \
      MOTOR_CAP_SET_DECELERATION | MOTOR_CAP_HOME)
 
@@ -77,7 +82,8 @@ typedef uint32_t motor_capability_mask_t;
      MOTOR_CAP_GET_STATUS)
 
 #define MOTOR_CAP_CONFIG_MASK \
-    (MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SAVE_PARAMETERS | \
+    (MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE | MOTOR_CAP_SET_POSITION | \
+     MOTOR_CAP_SET_ZERO | MOTOR_CAP_SAVE_PARAMETERS | \
      MOTOR_CAP_READ_PARAMETER | MOTOR_CAP_WRITE_PARAMETER)
 
 #define MOTOR_CAP_ALL \
@@ -111,6 +117,7 @@ enum motor_result {
     MOTOR_ERR_BUSY = -8,
     MOTOR_ERR_RANGE = -9,
     MOTOR_ERR_FAULT = -10,
+    MOTOR_ERR_NOT_CONFIGURED = -11,
 };
 
 /*
@@ -146,6 +153,8 @@ struct motor_ops {
 struct motor_motion_ops {
     motor_capability_mask_t capability_mask;
     int (*move_relative)(struct motor_base *me, int64_t position);
+    int (*move_relative_degrees)(struct motor_base *me, int32_t degrees);
+    int (*move_absolute_degrees)(struct motor_base *me, int32_t degrees);
     int (*move_absolute)(struct motor_base *me, int64_t position);
     int (*set_velocity)(struct motor_base *me, int32_t velocity);
     int (*set_acceleration)(struct motor_base *me, uint32_t acceleration);
@@ -170,6 +179,8 @@ struct motor_config_ops {
     motor_capability_mask_t capability_mask;
     int (*set_mode)(struct motor_base *me, uint32_t mode);
     int (*get_mode)(struct motor_base *me, uint32_t *mode);
+    int (*set_position)(struct motor_base *me, int64_t position);
+    int (*set_zero)(struct motor_base *me);
     int (*save_parameters)(struct motor_base *me);
     int (*read_parameter)(struct motor_base *me, uint16_t address, uint32_t *value);
     int (*write_parameter)(struct motor_base *me, uint16_t address, uint32_t value);
@@ -225,6 +236,8 @@ int motor_reset(struct motor_base *me);
 int motor_clear_fault(struct motor_base *me);
 
 int motor_move_relative(struct motor_base *me, int64_t position);
+int motor_move_relative_degrees(struct motor_base *me, int32_t degrees);
+int motor_move_absolute_degrees(struct motor_base *me, int32_t degrees);
 int motor_move_absolute(struct motor_base *me, int64_t position);
 int motor_set_velocity(struct motor_base *me, int32_t velocity);
 int motor_set_acceleration(struct motor_base *me, uint32_t acceleration);
@@ -241,6 +254,8 @@ int motor_get_alarm(struct motor_base *me, uint32_t *alarm);
 
 int motor_set_mode(struct motor_base *me, uint32_t mode);
 int motor_get_mode(struct motor_base *me, uint32_t *mode);
+int motor_set_position(struct motor_base *me, int64_t position);
+int motor_set_zero(struct motor_base *me);
 int motor_save_parameters(struct motor_base *me);
 int motor_read_parameter(struct motor_base *me, uint16_t address, uint32_t *value);
 int motor_write_parameter(struct motor_base *me, uint16_t address, uint32_t value);

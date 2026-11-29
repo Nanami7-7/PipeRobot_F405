@@ -1,0 +1,2 @@
+# Optional dependency for real serial ports only. Simulation/replay use stdlib.
+pyserial==3.5

@@ -40,7 +40,16 @@ struct motor_era {
     uint32_t cached_special_function;
     /* 缓存有效性位，不能用缓存数值是否为 0 来判断数据是否有效。 */
     uint32_t cache_valid_fields;
+    /* 电机圈数 : 输出圈数（减速比），用于把输出角度换算成电机脉冲。
+     * 2026-10-22 实测：打磨头转 90° 走 73773 脉冲 → 36:1。 */
+    uint16_t reduction_num;
+    uint16_t reduction_den;
+    /* 软限位：允许的最大绝对角度（度）；<=0 表示不限位。 */
+    int32_t limit_degrees;
 };
+
+/* 默认电子齿轮（32768:8192）下，电机一圈 = 8192 指令脉冲。 */
+#define MOTOR_ERA_PULSES_PER_REV 8192U
 
 int motor_era_init(struct motor_era *motor, const char *name,
                    const struct motor_modbus_endpoint *endpoint);

@@ -19,10 +19,12 @@
 
 /* PMC006B6 的地址使用手册中的对象字典地址。 */
 #define PMC_REG_ERROR              ((uint16_t)0x6000U)
+/* Bits 5..7 (UVLO/CERR/DERR) of 0x6000 only apply to high-speed torque mode. */
+#define PMC_ERROR_MODE_ONLY_BITS   ((uint16_t)0x00E0U)
 #define PMC_REG_STATE              ((uint16_t)0x6001U)
-#define PMC_REG_DIRECTION          ((uint16_t)0x6002U)
 #define PMC_REG_VELOCITY           ((uint16_t)0x6003U)
-#define PMC_REG_RELATIVE_POSITION  ((uint16_t)0x6005U)
+/* 0x6003/4 最大速度为 RAM，上电为 0；移动前速度未设时写这个默认值。 */
+#define MOTOR_STEPPER_DEFAULT_VELOCITY 10000
 #define PMC_REG_MODE               ((uint16_t)0x6007U)
 #define PMC_REG_START_SPEED        ((uint16_t)0x6008U)
 #define PMC_REG_STOP_SPEED         ((uint16_t)0x6009U)
@@ -115,9 +117,6 @@
 static const struct motor_register32 s_pmc_velocity = {
     PMC_REG_VELOCITY, PMC_REG_VELOCITY + 1U
 };
-static const struct motor_register32 s_pmc_relative_position = {
-    PMC_REG_RELATIVE_POSITION, PMC_REG_RELATIVE_POSITION + 1U
-};
 static const struct motor_register32 s_pmc_absolute_position = {
     PMC_REG_ABSOLUTE_POSITION, PMC_REG_ABSOLUTE_POSITION + 1U
 };
@@ -204,15 +203,25 @@ static int stepper_read(struct motor_stepper *self, uint16_t reg, uint16_t *valu
         self->endpoint.bus, self->endpoint.slave_id, reg, value, 1U));
 }
 
-/* PMC006B6 的 32 位量按显式高低字地址写入，避免依赖内存字节序。 */
+/*
+ * PMC006B6 的 32 位量按显式高低字地址写入，避免依赖内存字节序。
+ * 注意：手册附录中所有 32 位写入示例都是**两条 0x06 单寄存器写**
+ * （先高字后低字），驱动器对 0x10 多寄存器写无响应（实测：0x06 写
+ * 使能位成功，0x10 写位置寄存器 100% 超时），因此这里不用 0x10。
+ */
 static int stepper_write_s32(struct motor_stepper *self,
                              const struct motor_register32 *map,
                              int32_t value)
 {
     uint16_t words[2];
+    int ret;
+
     motor_modbus_s32_to_words(value, &words[0], &words[1]);
-    return stepper_map_bus_error(modbus_bus_write_registers(
-        self->endpoint.bus, self->endpoint.slave_id, map->high_reg, words, 2U));
+    ret = stepper_write(self, map->high_reg, words[0]);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    return stepper_write(self, (uint16_t)(map->high_reg + 1U), words[1]);
 }
 
 static int stepper_write_u32(struct motor_stepper *self,
@@ -220,9 +229,14 @@ static int stepper_write_u32(struct motor_stepper *self,
                              uint32_t value)
 {
     uint16_t words[2];
+    int ret;
+
     motor_modbus_u32_to_words(value, &words[0], &words[1]);
-    return stepper_map_bus_error(modbus_bus_write_registers(
-        self->endpoint.bus, self->endpoint.slave_id, map->high_reg, words, 2U));
+    ret = stepper_write(self, map->high_reg, words[0]);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    return stepper_write(self, (uint16_t)(map->high_reg + 1U), words[1]);
 }
 
 static int stepper_read_s32(struct motor_stepper *self,
@@ -421,28 +435,6 @@ static int stepper_check_i32(int64_t value, int32_t *out)
     return MOTOR_OK;
 }
 
-/* 相对位移是无符号 32 位，方向由 0x6002 单独指定，0 位移按手册拒绝。 */
-static int stepper_check_relative(int64_t position,
-                                  uint32_t *magnitude,
-                                  uint16_t *direction)
-{
-    uint64_t absolute_value;
-
-    if (magnitude == NULL || direction == NULL || position == 0) {
-        return MOTOR_ERR_RANGE;
-    }
-    if (position > 0) {
-        absolute_value = (uint64_t)position;
-        *direction = 1U;
-    } else {
-        /* 安全处理 INT64_MIN，避免直接取负溢出。 */
-        absolute_value = (uint64_t)(-(position + 1)) + 1ULL;
-        *direction = 0U;
-    }
-    if (absolute_value > UINT32_MAX) return MOTOR_ERR_RANGE;
-    *magnitude = (uint32_t)absolute_value;
-    return MOTOR_OK;
-}
 
 /* 普通位置模式的档位只有 0..8；速度模式允许手册规定的完整 16 位范围。 */
 static int stepper_check_basic_u16(uint32_t mode, uint32_t value)
@@ -460,6 +452,14 @@ static int stepper_check_basic_u16(uint32_t mode, uint32_t value)
  * 也不在启动阶段强制改写，更不能因此让初始化失败。这样可以避免设备上电
  * 后因非易失参数与软件配置暂时不同而被错误阻断，同时缓存的仍是真实读值。
  */
+static bool stepper_retryable_error(int err)
+{
+    return err == MOTOR_ERR_TIMEOUT || err == MOTOR_ERR_IO ||
+           err == MOTOR_ERR_PROTOCOL;
+}
+
+static int stepper_clear_mode_only_errors(struct motor_stepper *self);
+
 static int stepper_init_op(struct motor_base *me)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
@@ -474,34 +474,127 @@ static int stepper_init_op(struct motor_base *me)
         return ret;
     }
     (void)actual_mode;
+    /* Power-up can latch the mode-dependent error bits; clear them once. */
+    ret = stepper_clear_mode_only_errors(self);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
     /* 有意不比较失败：default_mode 不是启动时的强制写入命令。 */
     return MOTOR_OK;
 }
 
+/*
+ * 0x6000 的 bit5/6/7（UVLO/CERR/DERR）按手册只在高速力矩模式有效。
+ * 位置/速度模式下它们是上电或对磁过程留下的陈旧标志，写 1 即清除；
+ * bit0-4 的过热/过流/相错误不动，真实故障会立即重新置位。
+ * 返回写操作结果；调用方按需决定是否阻断后续动作。
+ */
+static int stepper_clear_mode_only_errors(struct motor_stepper *self)
+{
+    uint16_t alarm = 0U;
+    int ret = stepper_read(self, PMC_REG_ERROR, &alarm);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    if ((alarm & PMC_ERROR_MODE_ONLY_BITS) == 0U) {
+        return MOTOR_OK;
+    }
+    return stepper_write(self, PMC_REG_ERROR,
+                         (uint16_t)PMC_ERROR_MODE_ONLY_BITS);
+}
+
 static int stepper_enable(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base),
-                         PMC_REG_ENABLE, 1U);
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
+
+    /* Enabling re-runs the drive's magnetic calibration, which can latch the
+     * mode-only error bits again.  Clear them first (best effort).  The
+     * enable write is idempotent, so it is retried a couple of times on a
+     * marginal bus. */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        (void)stepper_clear_mode_only_errors(self);
+        ret = stepper_write(self, PMC_REG_ENABLE, 1U);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    return ret;
 }
 
 static int stepper_disable(struct motor_base *me)
 {
-    return stepper_write(container_of(me, struct motor_stepper, base),
-                         PMC_REG_ENABLE, 0U);
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
+
+    /* 失能写同样幂等；总线丢包时重试几次，避免 DISABLE 偶发 0x0009 超时。 */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        ret = stepper_write(self, PMC_REG_ENABLE, 0U);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    return ret;
+}
+
+/* 0x6053「终止运动」写 1 触发停止后会在驱动器内锁存为 1（实测停止后读回
+ * 仍为 1）。锁存期间驱动器拒绝新的位置命令，因此停止后、以及每次运动前
+ * 都要把它释放回 0。写 0 幂等且不会续走已被终止的运动。 */
+static int stepper_release_halt(struct motor_stepper *self, unsigned attempts)
+{
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
+
+    for (attempt = 0U; attempt < attempts; ++attempt) {
+        ret = stepper_write(self, PMC_REG_HALT, 0U);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    return ret;
 }
 
 static int stepper_stop(struct motor_base *me)
 {
-    /* 0x6053 是手册定义的终止运动寄存器，不等同于快速停止。 */
-    return stepper_write(container_of(me, struct motor_stepper, base),
-                         PMC_REG_HALT, 1U);
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
+
+    /* 0x6053 是手册定义的终止运动寄存器，不等同于快速停止。
+     * 停止属于安全操作，总线被状态轮询占满时单次写会偶发 0x0009 超时；
+     * 写 1 幂等，因此按 stepper_disable 的做法重试。 */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        ret = stepper_write(self, PMC_REG_HALT, 1U);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+
+    /* 释放锁存：驱动器已经停下，写 0 是安全的。释放失败不否定「已经停下」
+     * 这个安全事实，保留给下一次运动前再次释放，因此这里忽略返回值。 */
+    (void)stepper_release_halt(self, 2U);
+    return MOTOR_OK;
 }
 
 static int stepper_clear_fault(struct motor_base *me)
 {
-    /* 向 0x6000 写 0xFF 清除全部错误位，写 0 没有清除语义。 */
-    return stepper_write(container_of(me, struct motor_stepper, base),
-                         PMC_REG_ERROR, 0xFFU);
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int ret;
+
+    /* 0x6000 错误寄存器：写 0xFF 清除全部错误位，写 0 没有清除语义。 */
+    ret = stepper_write(self, PMC_REG_ERROR, 0xFFU);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    /* 0x6001 控制器状态的堵转位(bit2)是写 1 清除；stepper_status 的 FAULT
+     * 标志位来自它，只清 0x6000 不足以熄灭 FAULT。 */
+    return stepper_write(self, PMC_REG_STATE, (uint16_t)PMC_STATE_BIT_STALL);
 }
 
 static int stepper_get_alarm(struct motor_base *me, uint32_t *alarm)
@@ -513,9 +606,15 @@ static int stepper_get_alarm(struct motor_base *me, uint32_t *alarm)
     return ret;
 }
 
-static int stepper_status(struct motor_base *me, struct motor_status *status)
+/*
+ * One full status read sequence.  A marginal RS485 bus loses individual
+ * transactions at random; a multi-register sequence fails as soon as one
+ * read fails.  stepper_status() retries this whole sequence once, which
+ * restores a usable update rate without changing the bus itself.
+ */
+static int stepper_status_once(struct motor_stepper *self,
+                               struct motor_status *out)
 {
-    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     struct motor_status next;
     uint16_t alarm = 0U;
     uint16_t state = 0U;
@@ -527,11 +626,21 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
     int32_t velocity = 0;
     int ret;
 
-    if (status == NULL) return MOTOR_ERR_INVALID;
+    if (out == NULL) return MOTOR_ERR_INVALID;
     memset(&next, 0, sizeof(next));
 
     ret = stepper_read(self, PMC_REG_ERROR, &alarm);
     if (ret != MOTOR_OK) return ret;
+    /* The drive latches bits 5..7 (UVLO/CERR/DERR) on power-up and on every
+     * enable while running its magnetic calibration.  They only apply to
+     * high-speed torque mode, which this firmware never configures, so they
+     * are stale flags here.  Clear them on the drive (best effort) and keep
+     * them out of the reported alarm; bits 0..4 stay untouched. */
+    if ((alarm & PMC_ERROR_MODE_ONLY_BITS) != 0U) {
+        (void)stepper_write(self, PMC_REG_ERROR,
+                            (uint16_t)PMC_ERROR_MODE_ONLY_BITS);
+        alarm &= (uint16_t)~(uint16_t)PMC_ERROR_MODE_ONLY_BITS;
+    }
     ret = stepper_read(self, PMC_REG_STATE, &state);
     if (ret != MOTOR_OK) return ret;
     ret = stepper_read(self, PMC_REG_ENABLE, &enable);
@@ -593,27 +702,119 @@ static int stepper_status(struct motor_base *me, struct motor_status *status)
         self->cached_velocity = velocity;
         self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
     }
+    *out = next;
+    return MOTOR_OK;
+}
+
+static int stepper_status(struct motor_base *me, struct motor_status *status)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    struct motor_status next;
+    unsigned attempt;
+    int ret;
+
+    if (status == NULL) return MOTOR_ERR_INVALID;
+    for (attempt = 0U; attempt < 2U; ++attempt) {
+        ret = stepper_status_once(self, &next);
+        if (ret == MOTOR_OK) {
+            break;
+        }
+    }
+    if (ret != MOTOR_OK) {
+        /* Keep the previous cache and validity; the caller reports the last
+         * known-good status instead of a hole. */
+        return ret;
+    }
     *status = next;
     return MOTOR_OK;
 }
 
 /* 相对运动只对应基础位置模式；PP/PV 目标由专属 profile 扩展接口设置。 */
+static int stepper_move_relative(struct motor_base *me, int64_t position);
+static int stepper_move_absolute(struct motor_base *me, int64_t position);
+
+/* 按输出角度相对运动：内部按减速比换算成电机计数后走相对位移。 */
+static int stepper_move_relative_degrees(struct motor_base *me, int32_t degrees)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int64_t counts;
+    int64_t num;
+    int64_t den;
+
+    if (degrees == 0) {
+        return MOTOR_ERR_RANGE;
+    }
+    if (self->config.reduction_num == 0U || self->config.reduction_den == 0U) {
+        return MOTOR_ERR_RANGE;
+    }
+    num = (int64_t)degrees * MOTOR_STEPPER_ENCODER_COUNTS_PER_REV *
+          (int64_t)self->config.reduction_num;
+    den = 360 * (int64_t)self->config.reduction_den;
+    if (num >= 0) {
+        num += den / 2;
+    } else {
+        num -= den / 2;
+    }
+    counts = num / den;
+    if (counts == 0) {
+        return MOTOR_ERR_RANGE;
+    }
+    return stepper_move_relative(me, counts);
+}
+
+/* 相对运动改走「读当前位置 + 绝对定位目标」，使命令幂等、可在总线丢包时
+ * 安全重试（重发同一目标不会走两倍）。调用前电机须空闲（由绝对定位的
+ * require_idle 策略保证）。绝对位置 0 是手册定义的错误输入。 */
 static int stepper_move_relative(struct motor_base *me, int64_t position)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    uint32_t magnitude;
-    uint16_t direction;
-    uint32_t mode;
-    int ret = stepper_check_relative(position, &magnitude, &direction);
+    int32_t current = 0;
+    int64_t target;
+    unsigned attempt;
+    int ret;
 
-    if (ret != MOTOR_OK) return ret;
-    ret = stepper_get_current_mode(self, &mode);
-    if (ret == MOTOR_OK) {
-        ret = stepper_apply_policy(self, STEPPER_PARAMETER_RELATIVE_POSITION, mode);
+    if (position == 0) {
+        return MOTOR_ERR_RANGE;
     }
-    if (ret == MOTOR_OK) ret = stepper_write(self, PMC_REG_DIRECTION, direction);
-    if (ret == MOTOR_OK) ret = stepper_write_u32(self, &s_pmc_relative_position, magnitude);
-    return ret;
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        ret = stepper_read_s32(self, &s_pmc_motor_position, &current);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    target = (int64_t)current + position;
+    return stepper_move_absolute(me, target);
+}
+
+/* 转到零点参考下的绝对角度（方案 A）：目标 = 零点 + 角度换算成的计数。 */
+static int stepper_move_absolute_degrees(struct motor_base *me, int32_t degrees)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int64_t counts;
+    int64_t num;
+    int64_t den;
+    int64_t target;
+
+    if (self->zero_valid == 0U) {
+        return MOTOR_ERR_NOT_INITIALIZED;
+    }
+    if (self->config.reduction_num == 0U || self->config.reduction_den == 0U) {
+        return MOTOR_ERR_RANGE;
+    }
+    num = (int64_t)degrees * MOTOR_STEPPER_ENCODER_COUNTS_PER_REV *
+          (int64_t)self->config.reduction_num;
+    den = 360 * (int64_t)self->config.reduction_den;
+    if (num >= 0) {
+        num += den / 2;
+    } else {
+        num -= den / 2;
+    }
+    counts = num / den;
+    target = (int64_t)self->zero_position + counts;
+    return stepper_move_absolute(me, target);
 }
 
 /* 绝对位置为 0 是手册定义的错误输入，必须在任何总线访问前拒绝。 */
@@ -621,35 +822,89 @@ static int stepper_move_absolute(struct motor_base *me, int64_t position)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
     int32_t value;
-    uint32_t mode;
+    unsigned attempt;
     int ret;
 
     if (position == 0) return MOTOR_ERR_RANGE;
     ret = stepper_check_i32(position, &value);
     if (ret != MOTOR_OK) return ret;
-    ret = stepper_get_current_mode(self, &mode);
-    if (ret == MOTOR_OK) {
-        ret = stepper_apply_policy(self, STEPPER_PARAMETER_ABSOLUTE_POSITION, mode);
+
+    /* 位置软限位：非 0/0 时拒绝超程目标（保护直线轴机械行程）。 */
+    if ((self->config.limit_min != 0 || self->config.limit_max != 0) &&
+        (value < self->config.limit_min || value > self->config.limit_max)) {
+        return MOTOR_ERR_RANGE;
     }
-    if (ret == MOTOR_OK) ret = stepper_write_s32(self, &s_pmc_absolute_position, value);
+
+    /* 上电或上次停止可能留下 0x6053=1 的锁存，挡住位置命令。运动前先释放；
+     * 释放失败则本次移动无法被驱动器接受，直接返回错误而不是静默不动。 */
+    ret = stepper_release_halt(self, 2U);
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+
+    /* 0x6003/4 最大速度为 RAM，上电为 0；速度未设时移动命令会被接受但
+     * 电机不走。不能只看 cached_velocity：影子缓存非 0 而设备侧已被清 0 时
+     * （驱动器掉电/复位后会出现），会一直"命令成功但不动"。
+     * 因此这里直接读回设备值，为 0 就补写默认速度。 */
+    {
+        int32_t device_velocity = 0;
+
+        if (stepper_read_s32(self, &s_pmc_velocity, &device_velocity) != MOTOR_OK ||
+            device_velocity == 0) {
+            (void)stepper_write_s32(self, &s_pmc_velocity,
+                                    MOTOR_STEPPER_DEFAULT_VELOCITY);
+            self->cached_velocity = MOTOR_STEPPER_DEFAULT_VELOCITY;
+            self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+        } else {
+            self->cached_velocity = device_velocity;
+            self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
+        }
+    }
+
+    /* The same absolute target is idempotent, so retry on a marginal bus. */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        uint32_t mode;
+
+        ret = stepper_get_current_mode(self, &mode);
+        if (ret == MOTOR_OK) {
+            ret = stepper_apply_policy(self, STEPPER_PARAMETER_ABSOLUTE_POSITION, mode);
+        }
+        if (ret == MOTOR_OK) {
+            ret = stepper_write_s32(self, &s_pmc_absolute_position, value);
+        }
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
     return ret;
 }
 
 static int stepper_set_velocity(struct motor_base *me, int32_t velocity)
 {
     struct motor_stepper *self = container_of(me, struct motor_stepper, base);
-    const struct motor_register32 *map = &s_pmc_velocity;
-    uint32_t mode;
-    int ret = stepper_get_current_mode(self, &mode);
+    unsigned attempt;
+    int ret = MOTOR_ERR_IO;
 
-    if (ret == MOTOR_OK) {
-        ret = stepper_apply_policy(self, STEPPER_PARAMETER_VELOCITY, mode);
+    /* The write is idempotent (same speed value), so retry on a marginal bus. */
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        const struct motor_register32 *map = &s_pmc_velocity;
+        uint32_t mode;
+
+        ret = stepper_get_current_mode(self, &mode);
+        if (ret == MOTOR_OK) {
+            ret = stepper_apply_policy(self, STEPPER_PARAMETER_VELOCITY, mode);
+        }
+        if (ret == MOTOR_OK && (mode == MOTOR_STEPPER_MODE_PP ||
+                                mode == MOTOR_STEPPER_MODE_PV)) {
+            map = &s_pmc_profile_velocity;
+        }
+        if (ret == MOTOR_OK) {
+            ret = stepper_write_s32(self, map, velocity);
+        }
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
     }
-    if (ret == MOTOR_OK && (mode == MOTOR_STEPPER_MODE_PP ||
-                            mode == MOTOR_STEPPER_MODE_PV)) {
-        map = &s_pmc_profile_velocity;
-    }
-    if (ret == MOTOR_OK) ret = stepper_write_s32(self, map, velocity);
     if (ret == MOTOR_OK) {
         self->cached_velocity = velocity;
         self->cache_valid_fields |= MOTOR_CACHE_VALID_VELOCITY;
@@ -724,6 +979,45 @@ static int stepper_get_position(struct motor_base *me, int64_t *position)
         self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION;
     }
     return ret;
+}
+
+/* 写电机位置（0x600e/f）用于零位对齐。同一位置值重复写入幂等，故可重试。 */
+static int stepper_set_position(struct motor_base *me, int64_t position)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int32_t value;
+    unsigned attempt;
+    int ret = stepper_check_i32(position, &value);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    for (attempt = 0U; attempt < 3U; ++attempt) {
+        ret = stepper_write_s32(self, &s_pmc_motor_position, value);
+        if (ret == MOTOR_OK || !stepper_retryable_error(ret)) {
+            break;
+        }
+    }
+    if (ret == MOTOR_OK) {
+        self->cached_position = value;
+        self->cache_valid_fields |= MOTOR_CACHE_VALID_POSITION;
+    }
+    return ret;
+}
+
+/* 方案 A 软件偏置：把当前电机位置记录为零点参考。 */
+static int stepper_set_zero(struct motor_base *me)
+{
+    struct motor_stepper *self = container_of(me, struct motor_stepper, base);
+    int32_t current = 0;
+    int ret = stepper_read_s32(self, &s_pmc_motor_position, &current);
+
+    if (ret != MOTOR_OK) {
+        return ret;
+    }
+    self->zero_position = current;
+    self->zero_valid = 1U;
+    return MOTOR_OK;
 }
 
 static int stepper_get_encoder_position(struct motor_base *me, int64_t *position)
@@ -825,9 +1119,13 @@ static const struct motor_ops stepper_ops = {
 
 static const struct motor_motion_ops stepper_motion_ops = {
     .capability_mask = MOTOR_CAP_MOVE_RELATIVE | MOTOR_CAP_MOVE_ABSOLUTE |
+                       MOTOR_CAP_MOVE_RELATIVE_DEGREES |
+                       MOTOR_CAP_MOVE_ABSOLUTE_DEGREES |
                        MOTOR_CAP_SET_VELOCITY | MOTOR_CAP_SET_ACCELERATION |
                        MOTOR_CAP_SET_DECELERATION,
     .move_relative = stepper_move_relative,
+    .move_relative_degrees = stepper_move_relative_degrees,
+    .move_absolute_degrees = stepper_move_absolute_degrees,
     .move_absolute = stepper_move_absolute,
     .set_velocity = stepper_set_velocity,
     .set_acceleration = stepper_set_acceleration,
@@ -862,10 +1160,13 @@ static const struct motor_feedback_ops stepper_feedback_closed_loop_ops = {
 
 static const struct motor_config_ops stepper_config_ops = {
     .capability_mask = MOTOR_CAP_SET_MODE | MOTOR_CAP_GET_MODE |
+                       MOTOR_CAP_SET_POSITION | MOTOR_CAP_SET_ZERO |
                        MOTOR_CAP_SAVE_PARAMETERS | MOTOR_CAP_READ_PARAMETER |
                        MOTOR_CAP_WRITE_PARAMETER,
     .set_mode = stepper_set_mode,
     .get_mode = stepper_get_mode,
+    .set_position = stepper_set_position,
+    .set_zero = stepper_set_zero,
     .save_parameters = stepper_save,
     .read_parameter = stepper_read_parameter,
     .write_parameter = stepper_write_parameter

@@ -61,6 +61,9 @@ struct host_motor_job_port_ops {
         enum host_motor_job_cancel_reason reason,
         const struct host_motor_worker_cancel_filter *filter,
         size_t *cancelled_count);
+    /* 可选：查询是否已有待执行的安全 Job（例如 STOP/STOP_ALL）。用于让
+     * 状态轮询为安全操作让出总线。为 NULL 表示实现不支持，视为无挂起。 */
+    int (*has_pending_safety)(void *context, bool *pending);
 };
 
 struct host_motor_job_port {
@@ -95,6 +98,11 @@ int host_motor_job_port_cancel_pending(
     enum host_motor_job_cancel_reason reason,
     const struct host_motor_worker_cancel_filter *filter,
     size_t *cancelled_count);
+/* 查询是否已有待执行的安全 Job。实现不支持时返回 NOT_SUPPORTED 并置
+ * pending=false（调用方应把 NOT_SUPPORTED 当作「无挂起」处理）。 */
+int host_motor_job_port_has_pending_safety(
+    struct host_motor_job_port *port,
+    bool *pending);
 
 /*
  * 将一个已初始化、已绑定且完全空闲的 Executor 包装为同步端口。

@@ -91,12 +91,21 @@ typedef uint32_t motor_stepper_feature_mask_t;
  * 为兼容旧调用者，allowed_mode_mask 为 0 时按全部已知模式处理。
  * 开环模式即使配置了反馈器类型，也不会公开编码器位置或闭环实时速度接口。
  */
+/* 14 位绝对值编码器装在电机轴：16384 计数/电机圈。 */
+#define MOTOR_STEPPER_ENCODER_COUNTS_PER_REV 16384
+
 struct motor_stepper_config {
     enum motor_stepper_control_mode control_mode;
     enum motor_stepper_feedback_type feedback_type;
     enum motor_stepper_mode default_mode;
     uint32_t allowed_mode_mask;
     motor_stepper_feature_mask_t feature_mask;
+    /* 电机圈数 : 输出圈数（减速比）；用于把输出角度换算成电机计数。1/1=直连。 */
+    uint16_t reduction_num;
+    uint16_t reduction_den;
+    /* 位置软限位（电机位置计数）；min==max==0 表示不限位。 */
+    int32_t limit_min;
+    int32_t limit_max;
 };
 
 /* 控制器状态缓存有效位，供 PMC006B6 专属扩展接口使用。 */
@@ -119,6 +128,10 @@ struct motor_stepper {
     uint32_t cached_mode;
     /* 位置、速度和模式缓存的有效性位。 */
     uint32_t cache_valid_fields;
+
+    /* 零位标定（方案 A 软件偏置）：机械零点对应的电机位置计数。 */
+    int32_t zero_position;
+    uint8_t zero_valid;
 
     /* 最近一次完整状态读取得到的 PMC006B6 原始状态字。 */
     uint16_t cached_controller_state;
